@@ -142,6 +142,8 @@ final class CanvasView: NSView {
     private var isMovingSelection = false
     private var isResizing = false
     private var activeHandle: SelectionHandle = .body
+    /// 拖文本框控制点之前的框与字号：拖动过程中每一步都从这个起点算，避免累积误差。
+    private var textResizeStart: (box: CGRect, fontSize: CGFloat)?
     private var moveOffset: CGPoint = .zero
     private var selectionStart: CGPoint?
     private var selectionEnd: CGPoint?
@@ -152,8 +154,6 @@ final class CanvasView: NSView {
     var onRequestTextEdit: ((Annotation) -> Void)?
     var onStyleChanged: ((EditorStyle) -> Void)?
     var onRequestToolSwitch: ((ToolKind) -> Void)?
-    private var pendingTextEditID: UUID?
-    private var pendingTextEditOrigin: CGPoint = .zero
 
     private var draggedAnnotation: Annotation?
     private var annotationDragOrigin: CGPoint = .zero
@@ -294,12 +294,23 @@ final class CanvasView: NSView {
 
         // Selected highlight (view coordinates)
         if let selected = selectedAnnotation {
-            let box = viewRect(fromPixel: selected.boundingBox.insetBy(dx: -2, dy: -2))
-            NSColor.systemBlue.withAlphaComponent(0.9).setStroke()
-            let path = NSBezierPath(rect: box)
-            path.lineWidth = 1.5
-            path.stroke()
-            drawHandles(for: selected)
+            if case .text = selected.kind {
+                // 文本框：虚线框 + 小方块控制点（四角缩放、边中点调宽高、框内拖动）。
+                let box = viewRect(fromPixel: selected.textFrame)
+                let path = NSBezierPath(rect: box)
+                path.lineWidth = 1
+                path.setLineDash([3, 2], count: 2, phase: 0)
+                NSColor.systemBlue.setStroke()
+                path.stroke()
+                drawTextHandles(for: selected)
+            } else {
+                let box = viewRect(fromPixel: selected.boundingBox.insetBy(dx: -2, dy: -2))
+                NSColor.systemBlue.withAlphaComponent(0.9).setStroke()
+                let path = NSBezierPath(rect: box)
+                path.lineWidth = 1.5
+                path.stroke()
+                drawHandles(for: selected)
+            }
         }
 
         // Selection rect (select tool rubber band)
@@ -386,6 +397,30 @@ final class CanvasView: NSView {
         for p in pts {
             let r = NSRect(x: p.x - 4, y: p.y - 4, width: 8, height: 8)
             let path = NSBezierPath(rect: r)
+            path.lineWidth = 1
+            path.fill()
+            path.stroke()
+        }
+    }
+
+    /// 文本框的 8 个控制点：实心蓝色小方块，画在虚线框的四角与四边中点。
+    private func drawTextHandles(for ann: Annotation) {
+        let box = viewRect(fromPixel: ann.textFrame)
+        let pts = [
+            CGPoint(x: box.minX, y: box.minY),
+            CGPoint(x: box.midX, y: box.minY),
+            CGPoint(x: box.maxX, y: box.minY),
+            CGPoint(x: box.minX, y: box.midY),
+            CGPoint(x: box.maxX, y: box.midY),
+            CGPoint(x: box.minX, y: box.maxY),
+            CGPoint(x: box.midX, y: box.maxY),
+            CGPoint(x: box.maxX, y: box.maxY)
+        ]
+        let side: CGFloat = 6
+        NSColor.systemBlue.setFill()
+        NSColor.white.setStroke()
+        for p in pts {
+            let path = NSBezierPath(rect: NSRect(x: p.x - side / 2, y: p.y - side / 2, width: side, height: side))
             path.lineWidth = 1
             path.fill()
             path.stroke()
@@ -509,11 +544,6 @@ final class CanvasView: NSView {
             if let hit = annotation(at: p), case .text = hit.kind {
                 selectedAnnotation = hit
                 onRequestTextEdit?(hit)
-                if case .text(let origin, let content, let fontSize, let bold, let background) = hit.kind {
-                    pendingTextEditID = hit.id
-                    pendingTextEditOrigin = origin
-                    _ = (content, fontSize, bold, background)
-                }
                 return
             }
         }
@@ -525,9 +555,16 @@ final class CanvasView: NSView {
         if style.tool == .select {
             // 1) Resize selected annotation via handles
             if selectedAnnotation != nil, let handle = hitHandle(at: p) {
+                // 缩放也是一步可撤销的操作，落手前先压快照。
+                pushUndo()
                 isResizing = true
                 activeHandle = handle
                 dragStart = p
+                if let ann = selectedAnnotation, case .text(_, _, _, let fontSize, _, _) = ann.kind {
+                    textResizeStart = (ann.textFrame, fontSize)
+                } else {
+                    textResizeStart = nil
+                }
                 return
             }
             // 2) Drag existing annotation / pasted image (priority over selection frame)
@@ -757,6 +794,11 @@ final class CanvasView: NSView {
             isResizing = false
             isMovingSelection = false
             draggedAnnotation = nil
+            textResizeStart = nil
+            if style.tool == .select, case .text = selectedAnnotation?.kind {
+                // 松手后鼠标可能已经离开控制点：按当前位置把光标改回去。
+                updateTextCursor(at: imagePoint(from: event))
+            }
         }
 
         if style.tool == .view { return }
@@ -820,7 +862,45 @@ final class CanvasView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        // required for cursor updates if needed
+        updateTextCursor(at: imagePoint(from: event))
+    }
+
+    /// 鼠标悬停在选中的文本框上时换光标：
+    /// 四角 = 斜向缩放箭头，四边中点 = 横 / 竖双向箭头，框内 = 四向移动十字；其它位置还原。
+    private func updateTextCursor(at p: CGPoint) {
+        guard eraseBrushActive == false, style.tool == .select,
+              let ann = selectedAnnotation, case .text = ann.kind else {
+            // 选中没了（删除 / 取消选中）而鼠标没动：把之前换过的光标还原，免得一直保持斜箭头。
+            // 擦除刷有自己的光标（十字），交给它，这里不插手。
+            if textCursorActive {
+                textCursorActive = false
+                if !eraseBrushActive { NSCursor.arrow.set() }
+            }
+            return
+        }
+        if let handle = hitHandle(at: p) {
+            Self.cursor(forTextHandle: handle).set()
+            textCursorActive = true
+        } else if ann.textFrame.insetBy(dx: -4, dy: -4).contains(p) {
+            CustomCursor.textMove.set()
+            textCursorActive = true
+        } else {
+            textCursorActive = false
+            NSCursor.arrow.set()
+        }
+    }
+
+    /// 当前光标是不是被我们换成文本框专用的形状了（用来在选中消失后还原）。
+    private var textCursorActive = false
+
+    static func cursor(forTextHandle handle: SelectionHandle) -> NSCursor {
+        switch handle {
+        case .topLeft, .bottomRight: return CustomCursor.resizeTopLeftBottomRight
+        case .topRight, .bottomLeft: return CustomCursor.resizeTopRightBottomLeft
+        case .left, .right: return .resizeLeftRight
+        case .top, .bottom: return .resizeUpDown
+        default: return .arrow
+        }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -910,12 +990,30 @@ final class CanvasView: NSView {
             var r = CGRect(origin: origin, size: size)
             r = applyResize(r, to: point)
             ann.kind = .pastedImage(origin: r.origin, size: r.size, image: image)
-        case .text(let origin, let content, let fontSize, let bold, let background):
-            let box = ann.boundingBox
-            let original = max(hypot(box.width, box.height), 1)
-            let current = max(hypot(point.x - origin.x, point.y - origin.y), 1)
-            let newSize = max(8, min(200, fontSize * (current / original)))
-            ann.kind = .text(origin: origin, content: content, fontSize: newSize, bold: bold, backgroundColor: background)
+        case .text(let origin, let box, let content, let fontSize, let bold, let background):
+            let start = textResizeStart ?? (CGRect(origin: origin, size: box), fontSize)
+            var newBox: CGRect
+            var newFontSize = fontSize
+            switch activeHandle {
+            case .topLeft, .topRight, .bottomLeft, .bottomRight:
+                // 直角：对面的角不动，框和字号一起等比缩放。
+                let opposite = CGPoint(
+                    x: (activeHandle == .topLeft || activeHandle == .bottomLeft) ? start.0.maxX : start.0.minX,
+                    y: (activeHandle == .topLeft || activeHandle == .topRight) ? start.0.maxY : start.0.minY
+                )
+                let result = TextBoxResize.scaleCorner(
+                    startBox: start.0, startFontSize: start.1, opposite: opposite, pointer: point
+                )
+                newBox = result.box
+                newFontSize = result.fontSize
+            case .left, .right, .top, .bottom:
+                // 边中点：只改宽（文字自动重新换行）或只改高。
+                newBox = TextBoxResize.resizeEdge(startBox: start.0, handle: activeHandle, pointer: point)
+            default:
+                return
+            }
+            ann.kind = .text(origin: newBox.origin, size: newBox.size, content: content,
+                             fontSize: newFontSize, bold: bold, backgroundColor: background)
         default:
             break
         }
@@ -957,9 +1055,9 @@ final class CanvasView: NSView {
             ann.kind = .solidRect(rect: r.offsetBy(dx: delta.x, dy: delta.y), rounded: rounded)
         case .solidEllipse(let r):
             ann.kind = .solidEllipse(rect: r.offsetBy(dx: delta.x, dy: delta.y))
-        case .text(let o, let c, let fs, let b, let bg):
+        case .text(let o, let box, let c, let fs, let b, let bg):
             ann.kind = .text(origin: CGPoint(x: o.x + delta.x, y: o.y + delta.y),
-                             content: c, fontSize: fs, bold: b, backgroundColor: bg)
+                             size: box, content: c, fontSize: fs, bold: b, backgroundColor: bg)
         case .number(let c, let v):
             ann.kind = .number(center: CGPoint(x: c.x + delta.x, y: c.y + delta.y), value: v)
         case .pastedImage(let o, let s, let img):
@@ -1446,22 +1544,41 @@ final class CanvasView: NSView {
         return "已粘贴 \(Int(imgSize.width)) × \(Int(imgSize.height)) 像素（拖动放置，点击空白处固定）"
     }
 
+    /// 改文字内容 / 字号 / 加粗 / 底色。**框的位置与宽度保持不变** ——
+    /// 新文字在原来的宽度里重新自动换行；文字变高时框自己会长高。
     func updateText(annotation: Annotation, content: String, fontSize: CGFloat, bold: Bool, background: NSColor?) {
-        guard case .text(let origin, _, _, _, _) = annotation.kind else { return }
+        guard case .text(let origin, let box, _, _, _, _) = annotation.kind else { return }
         onWillMutate?()
-        annotation.kind = .text(origin: origin, content: content, fontSize: fontSize, bold: bold, backgroundColor: background)
+        annotation.kind = .text(origin: origin, size: box, content: Self.normalizedText(content),
+                                fontSize: fontSize, bold: bold, backgroundColor: background)
         tab?.markUnsaved()
         onAnnotationsChanged?()
         needsDisplay = true
     }
 
+    /// 输入框里的换行符统一成 `\n`（Windows 风格的 `\r\n` 会被当成两个换行）。
+    private static func normalizedText(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
     /// `color` 缺省时退回当前工具样式色；插入文字面板会显式传入自己的独立颜色。
     /// `background` 是文字底色，nil = 不铺底（「背景透明」）。
+    /// 新文字的框按"不换行"的自然大小给（文字宽 + 白边），之后拖边中点收窄它就会自动换行。
     func insertText(origin: CGPoint, content: String, fontSize: CGFloat, bold: Bool, background: NSColor?, color: NSColor? = nil) {
-        guard let tab, !content.isEmpty else { return }
+        guard let tab else { return }
+        let text = Self.normalizedText(content)
+        guard !text.isEmpty else { return }
         onWillMutate?()
+        let natural = AnnotationRenderer.measureText(content: text, fontSize: fontSize, bold: bold, maxWidth: nil)
+        let pad = AnnotationRenderer.textPadding * 2
+        // 框右端别伸出画面；伸不下了就在画面宽度内换行。
+        let maxWidth = max(Annotation.textMinSize.width, tab.pixelSize.width - origin.x)
+        let box = CGSize(
+            width: min(max(Annotation.textMinSize.width, natural.width + pad), maxWidth),
+            height: max(Annotation.textMinSize.height, natural.height + pad)
+        )
         let ann = Annotation(
-            kind: .text(origin: origin, content: content, fontSize: fontSize, bold: bold, backgroundColor: background),
+            kind: .text(origin: origin, size: box, content: text, fontSize: fontSize, bold: bold, backgroundColor: background),
             color: color ?? style.color,
             lineWidth: style.lineWidth
         )

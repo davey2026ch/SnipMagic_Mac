@@ -125,7 +125,10 @@ enum AnnotationKind {
     case ellipse(rect: CGRect)
     case solidRect(rect: CGRect, rounded: Bool)
     case solidEllipse(rect: CGRect)
-    case text(origin: CGPoint, content: String, fontSize: CGFloat, bold: Bool, backgroundColor: NSColor?)
+    /// 文本框。`size` 是用户可拖的框（图像像素）：
+    /// - `size.width` = 换行宽度，文字排到这个宽度就自动折行；
+    /// - `size.height` = 框高，文字从框顶往下排；文字比框高时框自动长到文字那么高。
+    case text(origin: CGPoint, size: CGSize, content: String, fontSize: CGFloat, bold: Bool, backgroundColor: NSColor?)
     case number(center: CGPoint, value: Int)
     case mosaic(rect: CGRect, cellSize: CGFloat, snapshot: CGImage)
     case pastedImage(origin: CGPoint, size: CGSize, image: CGImage)
@@ -159,10 +162,8 @@ final class Annotation {
             return box.insetBy(dx: -lineWidth * 2, dy: -lineWidth * 2)
         case .rect(let r, _), .ellipse(let r), .solidRect(let r, _), .solidEllipse(let r), .mosaic(let r, _, _):
             return r.standardized.insetBy(dx: -lineWidth, dy: -lineWidth)
-        case .text(let origin, let content, let fontSize, let bold, _):
-            let font: NSFont = bold ? .boldSystemFont(ofSize: fontSize) : .systemFont(ofSize: fontSize)
-            let size = (content as NSString).size(withAttributes: [.font: font])
-            return CGRect(origin: origin, size: CGSize(width: size.width + 8, height: size.height + 8))
+        case .text:
+            return textFrame
         case .number(let center, _):
             let r: CGFloat = 22
             return CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
@@ -170,6 +171,24 @@ final class Annotation {
             return CGRect(origin: origin, size: size)
         }
     }
+
+    /// 文本标注真正占住的框：宽 = 框宽，高 = max(框高, 文字排完的高度)。
+    /// 文字变多 / 变大后比框还高时，框跟着长高，保证字不会被框"截掉"。
+    var textFrame: CGRect {
+        guard case .text(let origin, let box, let content, let fontSize, let bold, _) = kind else {
+            return boundingBox
+        }
+        let width = max(Self.textMinSize.width, box.width)
+        let text = AnnotationRenderer.measureText(
+            content: content, fontSize: fontSize, bold: bold,
+            maxWidth: width - AnnotationRenderer.textPadding * 2
+        )
+        let height = max(box.height, text.height + AnnotationRenderer.textPadding * 2)
+        return CGRect(origin: origin, size: CGSize(width: width, height: height))
+    }
+
+    /// 文本框的最小尺寸（再小就放不下一个字、也捏不住控制点）。
+    static let textMinSize = CGSize(width: 20, height: 20)
 
     func contains(_ point: CGPoint) -> Bool {
         switch kind {
@@ -233,4 +252,53 @@ enum SelectionHandle: CaseIterable {
     case bottomLeft, bottom, bottomRight
     case start, end
     case body
+}
+
+/// 文本框拖控制点的纯几何规则（不碰 AppKit 事件，方便离屏验证）。
+///
+/// - 四个**直角**：整体等比缩放 —— 框跟着鼠标角走，字号按同一个比例变大变小；
+/// - 四条边**中点**：只改宽或只改高 —— 改宽度后文字在新的宽度里重新自动换行。
+enum TextBoxResize {
+    static let minFontSize: CGFloat = 8
+    static let maxFontSize: CGFloat = 200
+
+    /// 拖直角：`opposite` 是不动的那个角，`pointer` 是当前鼠标位置。
+    /// 返回新框与新字号；对角线被拖反了（鼠标越过对角）按绝对值算，不会出负宽高。
+    static func scaleCorner(startBox: CGRect, startFontSize: CGFloat,
+                            opposite: CGPoint, pointer: CGPoint) -> (box: CGRect, fontSize: CGFloat) {
+        let startDiag = max(hypot(startBox.width, startBox.height), 1)
+        let dragged = hypot(pointer.x - opposite.x, pointer.y - opposite.y)
+        var factor = dragged / startDiag
+        // 字号有上下限 → 反推缩放比例的上下限，框和字永远一起停住。
+        let minFactor = max(minFontSize / max(startFontSize, 1), Annotation.textMinSize.width / max(startBox.width, 1))
+        let maxFactor = maxFontSize / max(startFontSize, 1)
+        factor = min(maxFactor, max(minFactor, factor))
+        let size = CGSize(width: startBox.width * factor, height: startBox.height * factor)
+        let origin = CGPoint(
+            x: opposite.x + (startBox.minX - opposite.x) * factor,
+            y: opposite.y + (startBox.minY - opposite.y) * factor
+        )
+        return (CGRect(origin: origin, size: size), startFontSize * factor)
+    }
+
+    /// 拖边中点：只动一条边，对面的边不动。
+    static func resizeEdge(startBox: CGRect, handle: SelectionHandle, pointer: CGPoint) -> CGRect {
+        let minSize = Annotation.textMinSize
+        var r = startBox
+        switch handle {
+        case .left:
+            r.origin.x = min(startBox.maxX - minSize.width, pointer.x)
+            r.size.width = startBox.maxX - r.minX
+        case .right:
+            r.size.width = max(minSize.width, pointer.x - startBox.minX)
+        case .top:
+            r.origin.y = min(startBox.maxY - minSize.height, pointer.y)
+            r.size.height = startBox.maxY - r.minY
+        case .bottom:
+            r.size.height = max(minSize.height, pointer.y - startBox.minY)
+        default:
+            break
+        }
+        return r
+    }
 }

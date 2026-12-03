@@ -2261,7 +2261,7 @@ final class EditorViewController: NSViewController {
     }
 
     private func showTextEditPanel(for ann: Annotation) {
-        guard case .text(_, let content, let fontSize, let bold, let background) = ann.kind else { return }
+        guard case .text(_, _, let content, let fontSize, let bold, let background) = ann.kind else { return }
         let panel = TextInsertPanel(
             defaultColor: ann.color,
             content: content,

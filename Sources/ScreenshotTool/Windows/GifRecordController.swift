@@ -10,8 +10,14 @@ protocol GifRecordDelegate: AnyObject {
 /// GIF 录制窗口：一个**中间镂空**的窗口，镂空区就是录制区域。
 ///
 /// 为什么做成"洞"：录制区域里的像素必须是纯桌面，边框和按钮绝不能进画面。
-/// 所以窗口 = 2px 边框 + 洞 + 底部控制条，抓帧只抓洞的矩形，并额外把自己这个
-/// 窗口从 ScreenCaptureKit 里排除掉（双保险）。
+/// 所以窗口 = 2px 边框 + 洞，抓帧只抓洞的矩形，并额外把自己这个窗口从
+/// ScreenCaptureKit 里排除掉（双保险）。
+///
+/// ⚠️ 按钮和状态文字**不在这个窗口里**，而是放在紧贴其下方的独立小浮窗
+/// （`GifControlPanel`）里。原因：窗口哪怕挖了洞、洞里是透明的，也照样会把落在洞里的
+/// 鼠标点击全部拦下来 —— 用户点不到、也操作不了洞下面的程序，更别说录它们的鼠标键盘动作。
+/// 所以**一开始录制就让大窗口对鼠标完全"透明"**（`ignoresMouseEvents`），点击直接穿到下面；
+/// 而控制条是另一个窗口，照样能点「暂停 / 停止」，且点击它不会抢走下面程序的键盘焦点。
 final class GifRecordController: NSObject, NSWindowDelegate {
     private weak var delegate: GifRecordDelegate?
     private let screen: NSScreen
@@ -19,9 +25,11 @@ final class GifRecordController: NSObject, NSWindowDelegate {
     /// 是否把鼠标箭头录进画面（来自设置「录制鼠标箭头 - GIF录制」）。
     private let showsCursor: Bool
 
-    private var window: GifRecordWindow?
-    private var content: GifRecordContentView?
-    private var controlBar: GifControlBar? { content?.controlBar }
+    private(set) var window: GifRecordWindow?
+    private(set) var content: GifRecordContentView?
+    /// 控制条浮窗（状态文字 + 两个按钮）。
+    private(set) var controlPanel: GifControlPanel?
+    private var controlBar: GifControlBar? { controlPanel?.controlBar }
     private var recorder: GifScreenRecorder?
 
     private enum State { case idle, recording, paused, finishing }
@@ -42,15 +50,15 @@ final class GifRecordController: NSObject, NSWindowDelegate {
         var holeH: CGFloat = 400
         let visible = screen.visibleFrame
         let maxW = (visible.width - 40) * 0.9
-        let maxH = (visible.height - 80) * 0.9
+        let maxH = (visible.height - 80 - GifControlPanel.barHeight) * 0.9
         if holeW > maxW { holeW = maxW }
         if holeH > maxH { holeH = maxH }
 
         let w = (holeW + GifRecordContentView.border * 2).rounded()
-        let h = (holeH + GifRecordContentView.border * 2 + GifRecordContentView.barHeight).rounded()
+        let h = (holeH + GifRecordContentView.border * 2).rounded()
         let rect = NSRect(
             x: (visible.midX - w / 2).rounded(),
-            y: (visible.midY - h / 2).rounded(),
+            y: (visible.midY - h / 2 + GifControlPanel.barHeight / 2).rounded(),
             width: w,
             height: h
         )
@@ -68,26 +76,61 @@ final class GifRecordController: NSObject, NSWindowDelegate {
         window.isOpaque = false      // 内容区挖成"洞"，透出桌面
         window.hasShadow = true
         window.minSize = NSSize(width: 240, height: 190)
+        // 浮在所有窗口之上：录的时候下面的程序会被点到前台，框不能被它盖掉。
+        window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.delegate = self
         window.onEscape = { [weak self] in self?.cancel() }
 
         let content = GifRecordContentView(frame: NSRect(origin: .zero, size: rect.size))
         content.autoresizingMask = [.width, .height]
-        content.controlBar.primary.target = self
-        content.controlBar.primary.action = #selector(primaryClicked)
-        content.controlBar.secondary.target = self
-        content.controlBar.secondary.action = #selector(secondaryClicked)
         window.contentView = content
         self.content = content
 
-        window.center()
+        let panel = GifControlPanel(
+            contentRect: NSRect(x: 0, y: 0, width: w, height: GifControlPanel.barHeight),
+            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isReleasedWhenClosed = false
+        panel.controlBar.primary.target = self
+        panel.controlBar.primary.action = #selector(primaryClicked)
+        panel.controlBar.secondary.target = self
+        panel.controlBar.secondary.action = #selector(secondaryClicked)
+        panel.controlBar.onDragChanged = { [weak self] delta in self?.moveWindow(by: delta) }
+        controlPanel = panel
+
+        // 先记下窗口引用，再摆控制条 —— 控制条的位置是根据这个引用算的，顺序反了它会落到屏幕左下角。
+        self.window = window
+        window.orderFront(nil)
+        layoutControlPanel()
+        panel.orderFront(nil)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        self.window = window
         state = .idle
         refreshUI()
+    }
+
+    /// 控制条浮窗贴在大窗口正下方；下方放不下（贴着屏幕底边）就改贴在正上方。
+    private func layoutControlPanel() {
+        guard let window, let panel = controlPanel else { return }
+        let frame = window.frame
+        let barH = GifControlPanel.barHeight
+        var origin = NSPoint(x: frame.minX, y: frame.minY - barH)
+        let visible = (window.screen ?? screen).visibleFrame
+        if origin.y < visible.minY {
+            origin.y = frame.maxY
+        }
+        panel.setFrame(NSRect(origin: origin, size: NSSize(width: frame.width, height: barH)), display: false)
+    }
+
+    /// 在控制条空白处拖动 = 移动整个录制框（控制条原本就是窗口的一部分，拖它就该跟着走）。
+    private func moveWindow(by delta: CGPoint) {
+        guard let window, state == .idle else { return }
+        let origin = window.frame.origin
+        window.setFrameOrigin(NSPoint(x: origin.x + delta.x, y: origin.y + delta.y))
     }
 
     // MARK: - 状态机
@@ -121,7 +164,10 @@ final class GifRecordController: NSObject, NSWindowDelegate {
         // 改为在 windowWillResize 里锁住尺寸，按钮还在、只是按不动。
         window.isMovable = false
         window.standardWindowButton(.zoomButton)?.isEnabled = false
+        // 关键一步：录制的每一秒，落在框里（含边框和标题栏）的鼠标操作全部放行给下面的程序。
+        setPassThrough(true)
 
+        let excluded = [window.windowNumber, controlPanel?.windowNumber].compactMap { $0 }
         let recorder = GifScreenRecorder(screen: screen, region: region, fps: fps, showsCursor: showsCursor)
         self.recorder = recorder
         recorder.onStats = { [weak self] seconds, count in
@@ -133,19 +179,32 @@ final class GifRecordController: NSObject, NSWindowDelegate {
 
         Task { @MainActor in
             do {
-                try await recorder.start(excludingWindowNumbers: [window.windowNumber])
+                try await recorder.start(excludingWindowNumbers: excluded)
             } catch {
                 self.recorder = nil
                 self.state = .idle
+                self.restoreWindowInteraction()
                 self.refreshUI()
-                window.isMovable = true
-                window.standardWindowButton(.zoomButton)?.isEnabled = true
                 let alert = NSAlert()
                 alert.messageText = "GIF 录制启动失败"
                 alert.informativeText = error.localizedDescription
                 alert.runModal()
             }
         }
+    }
+
+    /// 录制框对鼠标"透明"（`true` = 录制中）或恢复可拖动（`false` = 待录制）。
+    /// 只动大窗口；控制条是另一个窗口，始终能点。
+    func setPassThrough(_ on: Bool) {
+        window?.ignoresMouseEvents = on
+    }
+
+    /// 回到"可拖动、可缩放"的待录制状态（启动失败时用）。
+    private func restoreWindowInteraction() {
+        guard let window else { return }
+        setPassThrough(false)
+        window.isMovable = true
+        window.standardWindowButton(.zoomButton)?.isEnabled = true
     }
 
     private func pauseRecording() {
@@ -191,9 +250,12 @@ final class GifRecordController: NSObject, NSWindowDelegate {
     private func closeWindow() {
         window?.onEscape = nil
         window?.delegate = nil
+        window?.ignoresMouseEvents = false
         window?.orderOut(nil)
         window = nil
         content = nil
+        controlPanel?.orderOut(nil)
+        controlPanel = nil
     }
 
     // MARK: - UI 同步
@@ -214,6 +276,7 @@ final class GifRecordController: NSObject, NSWindowDelegate {
             secondary.configure(title: "■ 停止", fill: NSColor.systemRed.withAlphaComponent(0.9))
             primary.isEnabled = true
             secondary.isEnabled = true
+            updateStats(seconds: 0, frames: 0)
         case .paused:
             primary.configure(title: "● 继续", fill: Theme.accent)
             secondary.configure(title: "■ 停止", fill: NSColor.systemRed.withAlphaComponent(0.9))
@@ -247,7 +310,8 @@ final class GifRecordController: NSObject, NSWindowDelegate {
     private func updateStats(seconds: TimeInterval, frames: Int) {
         guard state == .recording || state == .paused else { return }
         let prefix = state == .recording ? "录制中" : "已暂停"
-        controlBar?.statusLabel.stringValue = "\(prefix) \(Self.timeText(seconds)) · \(frames) 帧 · \(fps) fps"
+        controlBar?.statusLabel.stringValue =
+            "\(prefix) \(Self.timeText(seconds)) · \(frames) 帧 · \(fps) fps · 可直接操作框内内容"
     }
 
     private static func timeText(_ seconds: TimeInterval) -> String {
@@ -260,6 +324,11 @@ final class GifRecordController: NSObject, NSWindowDelegate {
     func windowDidResize(_ notification: Notification) {
         guard state == .idle else { return }
         updateIdleStatus()
+        layoutControlPanel()
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        layoutControlPanel()
     }
 
     /// 录制中锁死尺寸（拖边框也不动），按钮仍然是可点的外观。
@@ -278,7 +347,7 @@ final class GifRecordController: NSObject, NSWindowDelegate {
 
 // MARK: - 窗口
 
-/// Esc = 取消（录制中也一样）。
+/// Esc = 取消（待录制、且它是键盘焦点时）。
 final class GifRecordWindow: NSWindow {
     var onEscape: (() -> Void)?
 
@@ -293,23 +362,50 @@ final class GifRecordWindow: NSWindow {
     }
 }
 
-// MARK: - 内容视图（洞 + 边框 + 控制条）
+/// 控制条浮窗。
+///
+/// - `nonactivatingPanel`：点它的按钮**不会把我们的程序切到前台**，
+///   下面正在被录的程序因此保住键盘焦点 —— 用户点完「暂停」回去接着打字，不用再点一次原窗口。
+/// - 浮在普通窗口之上，下面的程序被点到前台时它也不会被盖住。
+final class GifControlPanel: NSPanel {
+    static let barHeight: CGFloat = 46
+
+    let controlBar = GifControlBar(frame: NSRect(x: 0, y: 0, width: 0, height: barHeight))
+
+    override init(contentRect: NSRect, styleMask style: NSWindow.StyleMask, backing: NSWindow.BackingStoreType, defer flag: Bool) {
+        super.init(contentRect: contentRect, styleMask: style, backing: backing, defer: flag)
+        isFloatingPanel = true
+        becomesKeyOnlyIfNeeded = true
+        hidesOnDeactivate = false
+        worksWhenModal = true
+        level = .floating
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        isMovable = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        contentView = controlBar
+    }
+
+    /// 它自己不当键盘焦点：键盘留给下面被录的程序，Esc 之类的按键不会误落到这里。
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - 内容视图（洞 + 边框）
 
 final class GifRecordContentView: NSView {
     static let border: CGFloat = 2
-    static let barHeight: CGFloat = 46
-
-    let controlBar = GifControlBar()
 
     override var isFlipped: Bool { true }
 
-    /// 录制区域（视图坐标）：四周留 2px 边框，底部留出控制条。
+    /// 录制区域（视图坐标）：四周各留 2px 边框。
     var holeRect: CGRect {
         CGRect(
             x: Self.border,
             y: Self.border,
             width: max(1, bounds.width - Self.border * 2),
-            height: max(1, bounds.height - Self.border * 2 - Self.barHeight)
+            height: max(1, bounds.height - Self.border * 2)
         )
     }
 
@@ -317,22 +413,10 @@ final class GifRecordContentView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
-        addSubview(controlBar)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
-
-    override func layout() {
-        super.layout()
-        controlBar.frame = NSRect(
-            x: 0,
-            y: bounds.height - Self.barHeight,
-            width: bounds.width,
-            height: Self.barHeight
-        )
-        needsDisplay = true
-    }
 
     override func draw(_ dirtyRect: NSRect) {
         // 只画边框：洞里什么都不画，窗口又是非不透明的 → 直接透出桌面。
@@ -344,8 +428,9 @@ final class GifRecordContentView: NSView {
     }
 }
 
-/// 底部控制条：左边状态文字，右边「主操作 / 次操作」两个按钮。
+/// 控制条：左边状态文字，右边「主操作 / 次操作」两个按钮。
 /// 按钮 104×32、间距 8、右留白 12（与 Windows 版一致）。
+/// 空白处可以按住拖动（移动整个录制框）。
 final class GifControlBar: NSView {
     let statusLabel = NSTextField(labelWithString: "")
     private var themeObserver: NSObjectProtocol?
@@ -363,13 +448,17 @@ final class GifControlBar: NSView {
     private static let gap: CGFloat = 8
     private static let rightInset: CGFloat = 12
 
+    /// 拖动起点（屏幕坐标）。
+    private var dragAnchor: CGPoint?
+    /// 在空白处拖动时的位移回调（每次增量，屏幕坐标）。
+    var onDragChanged: ((CGPoint) -> Void)?
+
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.cornerRadius = 8
-        layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
 
         statusLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         statusLabel.lineBreakMode = .byTruncatingTail
@@ -412,6 +501,23 @@ final class GifControlBar: NSView {
         primary.frame = NSRect(x: primaryX, y: y, width: Self.buttonW, height: Self.buttonH)
         statusLabel.frame = NSRect(x: 12, y: (bounds.height - 16) / 2, width: max(40, primaryX - 24), height: 16)
     }
+
+    // MARK: 空白处拖动
+
+    override func mouseDown(with event: NSEvent) {
+        dragAnchor = NSEvent.mouseLocation
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let anchor = dragAnchor else { return }
+        let now = NSEvent.mouseLocation
+        onDragChanged?(CGPoint(x: now.x - anchor.x, y: now.y - anchor.y))
+        dragAnchor = now
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragAnchor = nil
+    }
 }
 
 // MARK: - 控制条按钮
@@ -453,6 +559,9 @@ final class GifActionButton: NSButton {
         guard fill != self.fill else { return }
         configure(title: plainTitle, fill: fill)
     }
+
+    /// 控制条浮窗不当键盘焦点，所以第一下点击必须直接生效（否则会被系统当成"激活窗口"白白吃掉）。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         layer?.backgroundColor = fill.blended(withFraction: 0.18, of: .black)?.cgColor ?? fill.cgColor

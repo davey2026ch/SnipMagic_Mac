@@ -187,20 +187,8 @@ enum AnnotationRenderer {
             }
         case .solidEllipse(let rect):
             ctx.fillEllipse(in: rect)
-        case .text(let origin, let content, let fontSize, let bold, let backgroundColor):
-            let font: NSFont = bold ? .boldSystemFont(ofSize: fontSize) : .systemFont(ofSize: fontSize)
-            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-            let ns = content as NSString
-            let size = ns.size(withAttributes: attrs)
-            let drawRect = CGRect(x: origin.x, y: origin.y, width: size.width + 8, height: size.height + 8)
-            if let backgroundColor {
-                // 文字底色（可能是任意颜色，也可能半透明）；nil = 不铺底。
-                ctx.setFillColor((backgroundColor.usingColorSpace(.sRGB) ?? backgroundColor).cgColor)
-                ctx.fill(drawRect)
-            }
-            // Draw text via NSGraphicsContext for correct baseline handling.
-            let point = CGPoint(x: origin.x + 4, y: origin.y + 4)
-            ns.draw(at: point, withAttributes: attrs)
+        case .text:
+            drawText(ann, in: ctx, color: color)
         case .number(let center, let value):
             let r: CGFloat = 22
             let circle = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
@@ -221,6 +209,59 @@ enum AnnotationRenderer {
         case .pastedImage(let origin, let size, let image):
             NSImage(cgImage: image, size: size).draw(in: CGRect(origin: origin, size: size))
         }
+    }
+
+    // MARK: - 文本框：排版 + 绘制
+
+    /// 文字与框边之间留的白边（四边相同）。
+    static let textPadding: CGFloat = 4
+
+    private static let textDrawOptions: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+
+    static func textAttributes(fontSize: CGFloat, bold: Bool, color: NSColor) -> [NSAttributedString.Key: Any] {
+        let font: NSFont = bold ? .boldSystemFont(ofSize: fontSize) : .systemFont(ofSize: fontSize)
+        let paragraph = NSMutableParagraphStyle()
+        // 到框宽就按"词"折行；中文没有空格，系统会在字与字之间断开。
+        paragraph.lineBreakMode = .byWordWrapping
+        return [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
+    }
+
+    /// 文字排出来有多大。
+    /// - `maxWidth == nil`：不换行，按最长的一行算宽、各行加起来算高（新插入文字时的默认框）。
+    /// - 给了宽度：在这个宽度内自动换行后的实际占位。
+    static func measureText(content: String, fontSize: CGFloat, bold: Bool, maxWidth: CGFloat?) -> CGSize {
+        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        guard !normalized.isEmpty else { return .zero }
+        let attrs = textAttributes(fontSize: fontSize, bold: bold, color: .black)
+        guard let maxWidth = maxWidth, maxWidth.isFinite, maxWidth > 0 else {
+            var width: CGFloat = 0
+            var height: CGFloat = 0
+            for line in normalized.components(separatedBy: "\n") {
+                let s = (line as NSString).size(withAttributes: attrs)
+                width = max(width, s.width)
+                height += s.height
+            }
+            return CGSize(width: ceil(width), height: ceil(height))
+        }
+        let rect = (normalized as NSString).boundingRect(
+            with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+            options: textDrawOptions, attributes: attrs
+        )
+        return CGSize(width: ceil(min(maxWidth, rect.width)), height: ceil(rect.height))
+    }
+
+    /// 文字框：有底色就先把整个框铺满，再把文字从框顶往下排（到框宽自动换行）。
+    private static func drawText(_ ann: Annotation, in ctx: CGContext, color: NSColor) {
+        guard case .text(_, _, let content, let fontSize, let bold, let backgroundColor) = ann.kind else { return }
+        let frame = ann.textFrame
+        if let backgroundColor {
+            // 文字底色（可能是任意颜色，也可能半透明）；nil = 不铺底。
+            ctx.setFillColor((backgroundColor.usingColorSpace(.sRGB) ?? backgroundColor).cgColor)
+            ctx.fill(frame)
+        }
+        let attrs = textAttributes(fontSize: fontSize, bold: bold, color: color)
+        let inner = frame.insetBy(dx: textPadding, dy: textPadding)
+        (content as NSString).draw(with: inner, options: textDrawOptions, attributes: attrs)
     }
 
     private static func drawArrow(ctx: CGContext, start: CGPoint, end: CGPoint, color: NSColor, lineWidth: CGFloat) {

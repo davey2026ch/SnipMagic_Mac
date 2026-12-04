@@ -1,5 +1,22 @@
 # SnipMagic for macOS
 
+## ⚠️ The first launch will be blocked by macOS (read this first)
+
+> Messages like "cannot verify the developer", "not safe" or "is damaged" are **expected** with a self-signed
+> certificate; nothing is wrong with the app (it is not signed with a paid Apple Developer certificate).
+
+**How to allow it (once only):**
+
+1. Double-click the app in `Applications` once (macOS says it cannot be opened / verified — dismiss that dialog);
+2. Open **System Settings (macOS) → Privacy & Security → Security** — this is the Mac's own settings,
+   not the app's Settings window;
+3. Next to *"截图大师SnipMagic" was blocked…*, click **"Open Anyway"**;
+4. Enter your login password, then click **"Open"** in the confirmation dialog.
+
+Afterwards it launches normally with a double-click. If you **don't see** "Open Anyway", the block hasn't been
+triggered yet — go back to step 1 and double-click the app.
+(On macOS 14 and earlier you can also right-click the app in `Applications` → **Open** → **Open**.)
+
 **SnipMagic** (截图大师) is a native macOS screenshot tool written in Swift: region capture, scrolling long capture,
 **GIF screen recording**, multi-tab annotation editing, side-by-side comparison, zooming, a screen colour picker and
 OCR text/table extraction — ready to use out of the box.
@@ -143,8 +160,9 @@ settings sheet writes the key back.
    - **Apple Silicon (M series)**: `截图大师SnipMagic-v4.0.3.dmg` (arm64)
    - **Intel Mac**: `截图大师SnipMagic-v4.0.3-x86_64.dmg` (x86_64)
 2. Open the dmg and drag **截图大师SnipMagic** into `Applications`.
-3. **First launch**: the app is self-signed, so right-click it in `Applications` → **Open** →
-   **Open** again to get past Gatekeeper.
+3. **First launch**: macOS blocks the app once because it is self-signed — follow the steps in
+   **"The first launch will be blocked"** at the top: Mac **System Settings → Privacy & Security → Security** →
+   **"Open Anyway"**. Only needed once.
 4. Grant **Screen Recording** permission when asked (restart the app afterwards for the
    permission to take effect).
 

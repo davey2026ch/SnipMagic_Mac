@@ -82,15 +82,21 @@ enum DiskHygiene {
 
     /// `~/Library/Caches/<app>/updates/` 里的 dmg、替换脚本、暂存目录。
     /// 正常情况下替换脚本跑完会自己删掉，这里兜住"装到一半退出/失败"的残渣。
+    ///
+    /// ⚠️ 这几样是更新器的**状态文件**，不能当垃圾清掉：
+    /// - `last-failed-version.txt`：记住哪个版本自动更新失败过，清掉就会又开始每次启动弹更新；
+    /// - `last-install.txt`：上次安装的结果报告，还没被下一次启动消费；
+    /// - `update.log`：排查用的日志。
     private static func sweepUpdateArtifacts() {
         let fm = FileManager.default
         let dir = UpdateService.updateDirectory
+        let keep: Set<String> = ["last-failed-version.txt", "last-install.txt", "update.log"]
         guard let entries = try? fm.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else { return }
 
-        for url in entries {
+        for url in entries where !keep.contains(url.lastPathComponent) {
             guard isOlderThan(updateMinimumAge, at: url) else { continue }
             try? fm.removeItem(at: url)
         }

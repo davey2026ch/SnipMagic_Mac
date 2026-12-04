@@ -71,6 +71,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Show editor on launch
         editorWindow.showAndActivate()
 
+        // 上一次自动更新成没成：失败了就把原因讲清楚，并记住这个版本不再反复弹更新。
+        handlePreviousInstallResult()
+
         // Permission: must actively request so macOS registers us in
         // System Settings → Privacy & Security → Screen Recording.
         Task { @MainActor in
@@ -91,6 +94,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// 上一次自动安装的结果（替换脚本写在缓存目录里的小报告）：
+    /// - 成功：清掉"失败记忆"；
+    /// - 失败：记住这个版本（同一版本不再每次启动都弹更新），并把原因告诉用户。
+    ///
+    /// 以前替换失败是**静默**的：应用退出、旧版本被重新打开、下次启动又提示更新，
+    /// 用户看到的就是"升级后卡死/失败，然后无限重来"。
+    private func handlePreviousInstallResult() {
+        guard let report = UpdateService.consumeInstallReport() else { return }
+        switch report.outcome {
+        case .succeeded:
+            UpdateService.clearFailedVersion()
+        case .failed:
+            // 已经比失败的那个版本新了（用户自己装了新版）：这条记录作废，不用再提。
+            if !report.version.isEmpty,
+               UpdateService.compareVersions(UpdateService.currentVersion, report.version) > 0 {
+                UpdateService.clearFailedVersion()
+                return
+            }
+            if !report.version.isEmpty {
+                UpdateService.recordFailedVersion(report.version)
+            }
+            // 等主窗口先出来再弹，免得用户先看到"空桌面 + 对话框"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                let alert = NSAlert()
+                alert.messageText = "上次自动更新没有完成"
+                alert.informativeText = report.humanReason
+                    + "\n\n原来的版本还在，可以继续使用。"
+                    + "\n想更新的话，可以下载安装包手动替换（把应用拖进「应用程序」覆盖即可）。"
+                // 默认按钮给「好」：回车不该把人带去浏览器。
+                alert.addButton(withTitle: "好")
+                alert.addButton(withTitle: "打开发布页")
+                NSApp.activate(ignoringOtherApps: true)
+                if alert.runModal() == .alertSecondButtonReturn,
+                   let page = URL(string: "https://gitee.com/mrpu2020/SnipMagic_Mac/releases") {
+                    NSWorkspace.shared.open(page)
+                }
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

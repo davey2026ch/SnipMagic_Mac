@@ -35,6 +35,13 @@ enum UpdateError: LocalizedError {
     case mountFailed(String)
     case payloadMissing
     case stageFailed(String)
+    /// 应用所在位置不能就地替换（从 dmg 里直接运行、没有写权限、只读卷）。
+    case unwritableLocation(String)
+    /// 新包校验不通过（版本对不上、签名坏了、缺少可执行文件）。
+    case verifyFailed(String)
+    /// 外部命令（hdiutil / ditto / codesign）超时，已强制结束。
+    case toolTimeout(String)
+    case outOfSpace(String)
 
     var errorDescription: String? {
         switch self {
@@ -50,7 +57,44 @@ enum UpdateError: LocalizedError {
             return "安装包里没有找到应用程序。"
         case .stageFailed(let detail):
             return "复制新版本失败：\(detail)"
+        case .unwritableLocation(let detail):
+            return detail
+        case .verifyFailed(let detail):
+            return "新版本校验没通过：\(detail)"
+        case .toolTimeout(let detail):
+            return "\(detail)超时没有响应，已停止。请稍后重试，或手动下载安装包。"
+        case .outOfSpace(let detail):
+            return "磁盘空间不足：\(detail)"
         }
+    }
+}
+
+/// 上一次自动安装留给下一次启动的结果报告。
+/// 由替换脚本在缓存目录里写一个 `key=value` 文件；应用启动时读一次就删。
+struct UpdateInstallReport {
+    enum Outcome { case succeeded, failed }
+
+    var outcome: Outcome
+    var version: String
+    /// 失败发生在哪一步（英文短码，来自脚本）：copy / replace / verify / launch / move-old。
+    var step: String
+    /// 脚本原文或工具输出（可能为空）。
+    var message: String
+
+    /// 给用户看的一句话原因。
+    var humanReason: String {
+        let stepText: String
+        switch step {
+        case "copy": stepText = "把新版本复制到应用所在位置时失败"
+        case "move-old": stepText = "把旧版本改名挪开时失败（多半是没有写入权限）"
+        case "replace": stepText = "用新版本替换旧版本时失败"
+        case "verify": stepText = "新版本替换后校验不通过"
+        case "launch": stepText = "新版本替换成功，但重新打开时失败"
+        case "unwritable": stepText = "应用所在位置不可写入"
+        default: stepText = "替换过程中出错"
+        }
+        let detail = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return detail.isEmpty ? "\(stepText)。" : "\(stepText)：\(detail)"
     }
 }
 
@@ -175,10 +219,33 @@ final class UpdateService: NSObject {
     /// 启动时静默检测：只有「发现新版本」才会打扰用户，其余情况一律保持安静。
     func checkOnLaunch() {
         guard Self.isRunningFromAppBundle else { return }
+        // 已经比"失败过的版本"新了（用户自己装了新版）：清掉那条记忆。
+        if let failed = Self.lastFailedVersion, Self.compareVersions(Self.currentVersion, failed) >= 0 {
+            Self.clearFailedVersion()
+        }
         check { [weak self] outcome in
-            if case .available(let release) = outcome {
-                self?.promptAndInstall(release)
-            }
+            guard case .available(let release) = outcome else { return }
+            // 同一个版本自动更新失败过：**不再每次启动都弹**（否则就成了"点了失败、重开又弹"的死循环），
+            // 改由启动时的一次性说明告诉用户原因，想重试可到「设置 → 检查更新」手动来。
+            guard Self.shouldPromptOnLaunch(version: release.version) else { return }
+            self?.promptAndInstall(release)
+        }
+    }
+
+    /// 启动时要不要为这个版本弹更新窗（失败过的版本不再自动弹）。
+    static func shouldPromptOnLaunch(version: String) -> Bool {
+        lastFailedVersion != version
+    }
+
+    /// 这次失败是不是"同一台机器上必然复现"的？是的话就别每次启动都再弹一遍。
+    /// 网络断开、磁盘临时满、命令偶发超时属于瞬时问题，下次仍然值得再试。
+    static func isDeterministicFailure(_ error: Error) -> Bool {
+        guard let error = error as? UpdateError else { return false }
+        switch error {
+        case .unwritableLocation, .verifyFailed, .payloadMissing, .mountFailed, .notRunningFromApp:
+            return true
+        case .downloadFailed, .stageFailed, .toolTimeout, .outOfSpace, .busy:
+            return false
         }
     }
 
@@ -385,6 +452,15 @@ final class UpdateService: NSObject {
 
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        // 先确认能不能就地替换，再下载：从 dmg 里运行 / 没写权限时，
+        // 与其让用户等一次下载、退出、然后什么也没发生，不如现在就说清楚。
+        do {
+            try Self.preflight(target: Bundle.main.bundleURL)
+        } catch {
+            Self.recordFailedVersion(release.version)   // 这是确定性的，别每次启动再来一遍
+            presentFailure(error, release: release, dmgURL: nil)
+            return
+        }
         beginDownloadAndInstall(release)
     }
 
@@ -415,7 +491,10 @@ final class UpdateService: NSObject {
             case .success(let dmgURL):
                 panel.update(status: "正在安装…", detail: "替换当前应用后会自动重启")
                 panel.setIndeterminate(true)
-                self.install(dmgURL: dmgURL) { installResult in
+                // 把真实的安装阶段显示出来（挂载 / 复制 / 校验），而不是一直停在"正在安装…"
+                self.install(dmgURL: dmgURL, expectedVersion: release.version, onStage: { stage in
+                    panel.update(status: stage, detail: "替换当前应用后会自动重启")
+                }) { installResult in
                     switch installResult {
                     case .success:
                         panel.update(status: "更新完成，正在重启…", detail: "")
@@ -425,6 +504,11 @@ final class UpdateService: NSObject {
                         }
                     case .failure(let error):
                         self.finishProgressWindow()
+                        // 确定性的失败（位置不可写 / 包有问题 / 校验不过）：记住这个版本，
+                        // 下次启动就不再自动弹更新，免得用户被同一个必然失败的升级反复骚扰。
+                        if Self.isDeterministicFailure(error) {
+                            Self.recordFailedVersion(release.version)
+                        }
                         self.presentFailure(error, release: release, dmgURL: dmgURL)
                     }
                 }
@@ -493,6 +577,49 @@ final class UpdateService: NSObject {
         return base.appendingPathComponent("截图大师SnipMagic/updates", isDirectory: true)
     }
 
+    // MARK: - 安装结果 / 失败记忆
+
+    /// 替换脚本写的「这次到底装成了没有」；应用启动时读一次就删。
+    static var installReportURL: URL { updateDirectory.appendingPathComponent("last-install.txt") }
+    /// 替换过程日志（出问题时让用户发过来就能定位）。
+    static var installLogURL: URL { updateDirectory.appendingPathComponent("update.log") }
+    /// 记住「这个版本自动更新失败过」：同一个版本不再每次启动都弹，设置里可手动重试。
+    private static var failedVersionURL: URL { updateDirectory.appendingPathComponent("last-failed-version.txt") }
+
+    static var lastFailedVersion: String? {
+        guard let raw = try? String(contentsOf: failedVersionURL, encoding: .utf8) else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    static func recordFailedVersion(_ version: String) {
+        try? FileManager.default.createDirectory(at: updateDirectory, withIntermediateDirectories: true)
+        try? version.write(to: failedVersionURL, atomically: true, encoding: .utf8)
+    }
+
+    static func clearFailedVersion() {
+        try? FileManager.default.removeItem(at: failedVersionURL)
+    }
+
+    /// 读并删除上次安装留下的结果报告。没有报告 = 上次没走自动安装（或已经读过了）。
+    static func consumeInstallReport() -> UpdateInstallReport? {
+        guard let text = try? String(contentsOf: installReportURL, encoding: .utf8) else { return nil }
+        try? FileManager.default.removeItem(at: installReportURL)
+
+        var fields: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            guard let separator = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<separator]).trimmingCharacters(in: .whitespaces)
+            fields[key] = String(line[line.index(after: separator)...])
+        }
+        return UpdateInstallReport(
+            outcome: fields["result"] == "ok" ? .succeeded : .failed,
+            version: fields["version"] ?? "",
+            step: fields["step"] ?? "",
+            message: fields["message"] ?? ""
+        )
+    }
+
     private func finishDownload(_ result: Result<URL, Error>) {
         guard let completion = downloadCompletion else { return }
         downloadCompletion = nil
@@ -505,22 +632,33 @@ final class UpdateService: NSObject {
 
     /// 挂载 dmg、把里面的 .app 复制到缓存目录，然后启动替换脚本。
     /// 真正的替换在本进程退出后进行，因此调用方在成功后应立即退出 App。
-    /// `targetApp` 默认就是当前运行的 App 本身，参数化只为可测试。
+    /// - Parameters:
+    ///   - targetApp: 默认就是当前运行的 App 本身，参数化只为可测试。
+    ///   - expectedVersion: 预期版本号；给了就在复制后核对包内版本，防止装错包。
+    ///   - onStage: 安装阶段的人话进度。进度窗一直停在"正在安装…"会让人以为卡死。
     func install(
         dmgURL: URL,
         targetApp: URL? = nil,
+        expectedVersion: String? = nil,
+        onStage: ((String) -> Void)? = nil,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
         let target = targetApp ?? Bundle.main.bundleURL
-        guard target.pathExtension == "app" else {
-            completion(.failure(UpdateError.notRunningFromApp))
+        // 先确认"能不能就地替换"再动手：从 dmg 里运行、只读卷、没写权限时，
+        // 以前会在用户点了更新、App 都退出了以后才发现装不上 —— 表现就是"升级后软件不见了"。
+        do {
+            try Self.preflight(target: target)
+        } catch {
+            completion(.failure(error))
             return
         }
+        // 清掉上一次的结果文件，免得下次启动读到旧结论。
+        try? FileManager.default.removeItem(at: Self.installReportURL)
 
         DispatchQueue.global(qos: .userInitiated).async {
             let staged: Result<URL, Error>
             do {
-                staged = .success(try Self.stageApp(fromDMG: dmgURL))
+                staged = .success(try Self.stageApp(fromDMG: dmgURL, expectedVersion: expectedVersion, onStage: onStage))
             } catch {
                 staged = .failure(error)
             }
@@ -528,8 +666,12 @@ final class UpdateService: NSObject {
             DispatchQueue.main.async {
                 switch staged {
                 case .success(let stagedApp):
+                    onStage?("正在替换应用…")
                     do {
-                        try Self.launchSwapScript(targetApp: target, stagedApp: stagedApp, dmgURL: dmgURL)
+                        try Self.launchSwapScript(
+                            targetApp: target, stagedApp: stagedApp, dmgURL: dmgURL,
+                            version: expectedVersion ?? ""
+                        )
                         completion(.success(()))
                     } catch {
                         completion(.failure(error))
@@ -541,8 +683,40 @@ final class UpdateService: NSObject {
         }
     }
 
-    /// 同步执行命令行工具，返回退出码与合并后的输出。
-    private static func runTool(_ path: String, _ arguments: [String]) -> (status: Int32, output: String) {
+    /// 能不能就地替换？不能就提前说清楚。
+    /// 最常见的一种：用户直接从 dmg（只读卷）里双击运行，替换永远不可能成功。
+    static func preflight(target: URL) throws {
+        let fileManager = FileManager.default
+        guard target.pathExtension == "app" else { throw UpdateError.notRunningFromApp }
+        // 先认路径再说存在性：从 dmg 里运行是最常见的"每次都升级失败"，
+        // 这条建议跟应用是否还在原处无关。
+        if target.path.hasPrefix("/Volumes/") {
+            throw UpdateError.unwritableLocation(
+                "现在这个「\(AppInfo.name)」是直接从安装包（磁盘映像）里运行的，它自身不能被替换。\n\n"
+                + "请先把应用拖进「应用程序」文件夹，从那里打开后再更新。"
+            )
+        }
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: target.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw UpdateError.notRunningFromApp
+        }
+        let parent = target.deletingLastPathComponent()
+        if let values = try? parent.resourceValues(forKeys: [.volumeIsReadOnlyKey]), values.volumeIsReadOnly == true {
+            throw UpdateError.unwritableLocation("应用所在的磁盘是只读的，换不了文件。请把它移到「应用程序」文件夹后再更新。")
+        }
+        guard fileManager.isWritableFile(atPath: parent.path) else {
+            throw UpdateError.unwritableLocation(
+                "当前账号没有权限改动「\(parent.lastPathComponent)」里的应用。\n\n"
+                + "请把应用放到有写入权限的位置，或下载安装包手动替换。"
+            )
+        }
+    }
+
+    /// 同步执行命令行工具（带超时），返回退出码与合并后的输出。
+    /// （internal 而非 private：离屏验证会直接调它测超时。）
+    /// ⚠️ 一定要有超时：hdiutil / ditto 在个别机器上会一直不返回，
+    /// 表现就是进度窗的圈一直转（用户只能强退，还以为升级把软件弄坏了）。
+    static func runTool(_ path: String, _ arguments: [String], timeout: TimeInterval) -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
@@ -554,44 +728,138 @@ final class UpdateService: NSObject {
         } catch {
             return (-1, error.localizedDescription)
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        // 边跑边读，避免子进程输出多时双方互相等死
+        var collected = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            collected = pipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline { usleep(50_000) }
+        if process.isRunning {
+            process.terminate()
+            for _ in 0..<20 where process.isRunning { usleep(50_000) }
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            _ = group.wait(timeout: .now() + 2)
+            let name = (path as NSString).lastPathComponent
+            return (-2, "\(name) 超过 \(Int(timeout)) 秒没有响应")
+        }
         process.waitUntilExit()
-        return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        _ = group.wait(timeout: .now() + 2)
+        return (process.terminationStatus, String(data: collected, encoding: .utf8) ?? "")
     }
 
     /// 挂载 dmg 并把其中的 .app 复制到缓存目录（正在运行的 .app 不能就地替换）。
-    private static func stageApp(fromDMG dmgURL: URL) throws -> URL {
+    /// 复制完核对版本号与代码签名，避免把坏包换到用户机器上。
+    private static func stageApp(
+        fromDMG dmgURL: URL,
+        expectedVersion: String?,
+        onStage: ((String) -> Void)?
+    ) throws -> URL {
         let fileManager = FileManager.default
+        onStage?("正在挂载安装包…")
         let mountPoint = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("SnipMagic-mount-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: mountPoint, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: mountPoint) }
 
         let attach = runTool("/usr/bin/hdiutil", [
-            "attach", "-nobrowse", "-noverify", "-readonly",
+            "attach", "-nobrowse", "-noautoopen", "-noverify", "-readonly",
             "-mountpoint", mountPoint.path, dmgURL.path
-        ])
+        ], timeout: 60)
         guard attach.status == 0 else {
-            throw UpdateError.mountFailed(attach.output.trimmingCharacters(in: .whitespacesAndNewlines))
+            throw UpdateError.mountFailed(Self.mountErrorText(attach.output))
         }
         // detach 必须早于上面那个 removeItem，defer 是后进先出，顺序刚好
-        defer { _ = runTool("/usr/bin/hdiutil", ["detach", mountPoint.path, "-force"]) }
+        defer { _ = runTool("/usr/bin/hdiutil", ["detach", mountPoint.path, "-force"], timeout: 30) }
 
         let entries = (try? fileManager.contentsOfDirectory(at: mountPoint, includingPropertiesForKeys: nil)) ?? []
         guard let sourceApp = entries.first(where: { $0.pathExtension == "app" }) else {
             throw UpdateError.payloadMissing
         }
 
+        // 空间检查：要再放一份新版本，替换时还要留旧版本的备份
+        if let needKB = Self.directorySizeKB(sourceApp), needKB > 0 {
+            let available = (try? updateDirectory.resourceValues(
+                forKeys: [.volumeAvailableCapacityForImportantUsageKey]
+            ).volumeAvailableCapacityForImportantUsage) ?? nil
+            if let available, available < Int64(needKB) * 1024 * 2 {
+                throw UpdateError.outOfSpace("安装至少还需要 \(Self.byteText(Int64(needKB) * 1024 * 2))，请清理后重试。")
+            }
+        }
+
         let stagingRoot = updateDirectory.appendingPathComponent("staged-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
         let stagedApp = stagingRoot.appendingPathComponent(sourceApp.lastPathComponent, isDirectory: true)
 
-        // ditto 保留代码签名与扩展属性，cp -R 不保证
-        let copy = runTool("/usr/bin/ditto", [sourceApp.path, stagedApp.path])
-        guard copy.status == 0 else {
-            throw UpdateError.stageFailed(copy.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        do {
+            onStage?("正在复制新版本…")
+            // ditto 保留代码签名与扩展属性，cp -R 不保证
+            let copy = runTool("/usr/bin/ditto", [sourceApp.path, stagedApp.path], timeout: 150)
+            guard copy.status == 0 else {
+                throw UpdateError.stageFailed(copy.output.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+
+            onStage?("正在校验新版本…")
+            try Self.verifyStagedApp(stagedApp, expectedVersion: expectedVersion)
+            return stagedApp
+        } catch {
+            // 失败别在缓存目录里留半份应用
+            try? fileManager.removeItem(at: stagingRoot)
+            throw error
         }
-        return stagedApp
+    }
+
+    /// hdiutil 的输出对用户没有意义，翻成人话（顺便滤掉弃用警告）。
+    private static func mountErrorText(_ output: String) -> String {
+        let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.contains("资源忙") || text.lowercased().contains("resource busy") {
+            return "安装包已经挂在别处了。请先在访达里把它推出（或重启电脑）后再试。"
+        }
+        if text.contains("无法识别") || text.lowercased().contains("not recognized") {
+            return "安装包文件不完整或已损坏，请重新下载。"
+        }
+        let reason = text.split(separator: "\n")
+            .map(String.init)
+            .filter { !$0.contains("deprecated") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .suffix(2)
+            .joined(separator: " ")
+        return reason.isEmpty ? "未知原因" : reason
+    }
+
+    /// 复制到暂存区的新包必须是完整的应用：有可执行文件、版本号对得上、代码签名没坏。
+    private static func verifyStagedApp(_ app: URL, expectedVersion: String?) throws {
+        let fileManager = FileManager.default
+        guard let bundle = Bundle(path: app.path),
+              let executable = bundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String,
+              fileManager.isExecutableFile(
+                atPath: app.appendingPathComponent("Contents/MacOS/\(executable)").path
+              ) else {
+            throw UpdateError.verifyFailed("安装包里的应用不完整（缺少可执行文件），可能没下载完整")
+        }
+        if let expectedVersion, !expectedVersion.isEmpty {
+            let found = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+            guard found == expectedVersion else {
+                throw UpdateError.verifyFailed(
+                    "安装包里的版本是 \(found.isEmpty ? "未知" : found)，不是要更新的 \(expectedVersion)"
+                )
+            }
+        }
+        let verify = runTool("/usr/bin/codesign", ["--verify", "--strict", app.path], timeout: 30)
+        guard verify.status == 0 else {
+            throw UpdateError.verifyFailed("新版本的代码签名校验失败，安装包可能损坏，请重新下载")
+        }
+    }
+
+    /// 目录大小（KB）；失败返回 nil（只是空间检查，拿不到就不拦）。
+    private static func directorySizeKB(_ url: URL) -> Int? {
+        let result = runTool("/usr/bin/du", ["-sk", url.path], timeout: 15)
+        guard result.status == 0,
+              let first = result.output.split(separator: "\t").first,
+              let kb = Int(first.trimmingCharacters(in: .whitespaces)) else { return nil }
+        return kb
     }
 
     /// 单引号包裹，供 shell 使用（路径里有中文和空格）。
@@ -599,9 +867,16 @@ final class UpdateService: NSObject {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// 生成并启动替换脚本。脚本先等本进程退出，再替换 .app，最后重新打开；
-    /// 替换失败会回滚并至少把 dmg 打开，保证不会把用户的应用弄丢。
-    private static func launchSwapScript(targetApp: URL, stagedApp: URL, dmgURL: URL) throws {
+    /// 生成并启动替换脚本。脚本先等本进程退出（最多 15 秒，之后强制结束），
+    /// 再把新版本复制到目标旁边、改名交换、校验版本、重新打开；
+    /// **任何一步失败都回滚到旧版本并重新打开它**，同时把原因写到结果文件，
+    /// 下次启动由应用告诉用户到底发生了什么（以前是静默失败，用户只看到"升级后没了/又让我升级"）。
+    private static func launchSwapScript(
+        targetApp: URL,
+        stagedApp: URL,
+        dmgURL: URL,
+        version: String
+    ) throws {
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: updateDirectory, withIntermediateDirectories: true)
 
@@ -612,48 +887,105 @@ final class UpdateService: NSObject {
 
         let script = """
         #!/bin/bash
-        # 由「截图大师 SnipMagic」自动更新生成：等旧进程退出 → 替换 .app → 重新打开。
-        # 失败时一律回滚，最差情况也只是弹出 dmg 让用户手动安装。
+        # 由「截图大师 SnipMagic」自动更新生成，不要手改。
         APP=\(shellQuoted(targetApp.path))
         NEW=\(shellQuoted(stagedApp.path))
         BACKUP=\(shellQuoted(backupPath))
         STAGE=\(shellQuoted(stagingRoot.path))
         DMG=\(shellQuoted(dmgURL.path))
+        REPORT=\(shellQuoted(installReportURL.path))
+        LOG=\(shellQuoted(installLogURL.path))
+        WANT=\(shellQuoted(version))
         PID=\(pid)
+        SIDE="${APP}.updating-$$"
 
-        for _ in {1..240}; do
-            kill -0 "$PID" 2>/dev/null || break
-            sleep 0.5
+        log() { printf '[%s] %s\\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+        report() {  # report <ok|fail> <step> <message>
+          {
+            echo "result=$1"
+            echo "step=$2"
+            echo "message=$3"
+            echo "version=$WANT"
+          } > "$REPORT"
+        }
+
+        finish_fail() {  # finish_fail <step> <message>
+          local step="$1" msg="$2"
+          log "FAIL step=$step msg=$msg"
+          if [ -d "$BACKUP" ]; then
+            rm -rf "$APP"
+            mv "$BACKUP" "$APP" && log "已回滚到旧版本"
+          fi
+          rm -rf "$SIDE"
+          rm -rf "$STAGE"
+          report fail "$step" "$msg"
+          if [ -d "$APP" ]; then
+            /usr/bin/open "$APP" >>"$LOG" 2>&1 || true
+          else
+            /usr/bin/open "$DMG" >>"$LOG" 2>&1 || true
+          fi
+          ( sleep 2; rm -f "$0" ) >/dev/null 2>&1 &
+          exit 1
+        }
+
+        # 日志别无限长
+        if [ -f "$LOG" ] && [ "$(stat -f%z "$LOG" 2>/dev/null || echo 0)" -gt 524288 ]; then : > "$LOG"; fi
+        log "开始更新 PID=$PID WANT=$WANT APP=$APP"
+
+        # 1) 等旧进程退出（15 秒），不行就 SIGTERM，再不行 SIGKILL —— 避免无限等待
+        for _ in $(seq 1 60); do
+          kill -0 "$PID" 2>/dev/null || break
+          sleep 0.25
         done
-        sleep 0.4
-
-        # 旧版本先改名留着（同卷内几乎瞬间完成），替换成功才删除
-        if ! mv "$APP" "$BACKUP" 2>/dev/null; then
-            chmod -R u+w "$APP" 2>/dev/null
-            mv "$APP" "$BACKUP" 2>/dev/null
+        if kill -0 "$PID" 2>/dev/null; then
+          log "旧进程 15 秒未退出，发 SIGTERM"
+          kill -TERM "$PID" 2>/dev/null
+          for _ in $(seq 1 40); do kill -0 "$PID" 2>/dev/null || break; sleep 0.25; done
+          if kill -0 "$PID" 2>/dev/null; then
+            log "仍未退出，发 SIGKILL"
+            kill -KILL "$PID" 2>/dev/null
+            sleep 1
+          fi
         fi
 
-        if [ -d "$BACKUP" ]; then
-            if /usr/bin/ditto "$NEW" "$APP"; then
-                /usr/bin/xattr -dr com.apple.quarantine "$APP" >/dev/null 2>&1
-                rm -rf "$BACKUP"
-                /usr/bin/open "$APP"
-            else
-                rm -rf "$APP"
-                mv "$BACKUP" "$APP"
-                /usr/bin/open "$APP"
-            fi
-            REPLACED=1
-        else
-            # 没有写权限（例如装在只读位置）：把安装包打开，交给用户手动拖
-            /usr/bin/open "$DMG"
-            REPLACED=0
+        # 2) 先把新版本复制到目标旁边（同一磁盘），复制完整后才做改名交换
+        rm -rf "$SIDE"
+        if ! /usr/bin/ditto "$NEW" "$SIDE" >>"$LOG" 2>&1; then
+          finish_fail copy "复制新版本失败（可能是磁盘空间不足）"
         fi
+
+        # 3) 校验复制出来的版本号
+        GOT=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SIDE/Contents/Info.plist" 2>/dev/null)
+        if [ -n "$WANT" ] && [ "$GOT" != "$WANT" ]; then
+          finish_fail verify "复制出来的版本号是 ${GOT:-未知}，不是 $WANT"
+        fi
+
+        # 4) 旧版本改名留备份，新版本改名就位（同卷 rename，几乎瞬间）
+        if [ -e "$BACKUP" ]; then rm -rf "$BACKUP"; fi
+        if ! mv "$APP" "$BACKUP" >>"$LOG" 2>&1; then
+          chmod -R u+w "$APP" 2>/dev/null
+          if ! mv "$APP" "$BACKUP" >>"$LOG" 2>&1; then
+            finish_fail move-old "没有权限改动应用所在文件夹"
+          fi
+        fi
+        if ! mv "$SIDE" "$APP" >>"$LOG" 2>&1; then
+          finish_fail replace "新版本就位失败"
+        fi
+        /usr/bin/xattr -dr com.apple.quarantine "$APP" >/dev/null 2>&1
+
+        # 5) 成功：先写结果再打开（万一打不开，下次启动也能说清楚）
+        report ok "" ""
+        rm -rf "$BACKUP"
         rm -rf "$STAGE"
-        # 换成功了就把安装包删掉，别在缓存目录里留一份 dmg。
-        if [ "$REPLACED" = "1" ]; then rm -f "$DMG"; fi
-        # 脚本删自己必须延后：bash 还在按行读这个文件，读之前删掉会中断执行。
-        ( sleep 3; rm -f "$0" ) >/dev/null 2>&1 &
+        rm -f "$DMG"
+        log "替换成功，启动新版本"
+        if ! /usr/bin/open "$APP" >>"$LOG" 2>&1; then
+          log "open 失败"
+          report fail launch "新版本已经装好，但系统没能自动打开它，请手动打开"
+        fi
+        # 脚本删自己必须延后：bash 还在按行读这个文件
+        ( sleep 2; rm -f "$0" ) >/dev/null 2>&1 &
+        exit 0
         """
 
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)

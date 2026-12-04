@@ -2,7 +2,7 @@
 
 **截图大师 SnipMagic** 是一款用 Swift 编写的 macOS 原生截图工具：区域截图、滚动长截图、**GIF 屏幕录制**、多页签标注编辑、左右对比、缩放、取色、OCR 文字/表格识别，开箱即用。
 
-![Swift](https://img.shields.io/badge/Swift-5.9%2B-F05138) ![macOS](https://img.shields.io/badge/macOS-14%2B-000000) ![License](https://img.shields.io/badge/License-MIT-green) ![Release](https://img.shields.io/badge/版本-v4.0.2-blue)
+![Swift](https://img.shields.io/badge/Swift-5.9%2B-F05138) ![macOS](https://img.shields.io/badge/macOS-14%2B-000000) ![License](https://img.shields.io/badge/License-MIT-green) ![Release](https://img.shields.io/badge/版本-v4.0.3-blue)
 
 [English](README.en.md) | 简体中文
 
@@ -218,9 +218,12 @@
 
 - **只提示，不偷偷装**：发现新版本只弹窗，点「立即更新」才开始下载；点「稍后」本次不再打扰
 - **自动匹配芯片**：按本机真实硬件挑安装包（`截图大师SnipMagic-vX.Y.Z.dmg` = Apple 芯片，`截图大师SnipMagic-vX.Y.Z-x86_64.dmg` = Intel）
-- **替换有兜底**：先把旧版改名为 `.update-backup` 再覆盖，失败自动回滚；目录不可写时会打开 dmg 让用户手动拖，最差情况也不会把应用弄丢
+- **替换前先检查能不能装**：如果应用是从 dmg 里直接运行的、或所在文件夹不可写，会先提示「把应用拖进“应用程序”」，不会白下载、白退出一次
+- **替换有兜底**：新包先校验（版本 / 完整性 / 签名），再「复制到旁边 → 改名替换」；任何一步失败都自动回滚并重新打开旧版本，同时记下原因
+- **失败会讲清楚、不反复打扰**：下次启动会说明上次为什么没更新成功；同一个版本失败过就不再每次启动都弹，可在「设置」里手动重试
+- **不会无限等**：挂载、复制等步骤都有超时；升级时旧进程 15 秒不退出会被强制结束，不会一直卡在“正在安装”
 - **不内置任何密钥**：读取 Release 走 Gitee 公开接口，无需令牌
-- 安装包缓存在 `~/Library/Caches/截图大师SnipMagic/updates/`
+- 安装包缓存在 `~/Library/Caches/截图大师SnipMagic/updates/`，替换日志在同目录的 `update.log`
 
 ### 其他
 
@@ -258,8 +261,8 @@
 ### 下载安装（推荐）
 
 1. 前往 [Releases](https://gitee.com/mrpu2020/SnipMagic_Mac/releases) 下载最新 `.dmg`；
-   - **Apple Silicon（M 系列）**：下载 `截图大师SnipMagic-v4.0.2.dmg`（arm64）
-   - **Intel Mac**：下载 `截图大师SnipMagic-v4.0.2-x86_64.dmg`（x86_64）
+   - **Apple Silicon（M 系列）**：下载 `截图大师SnipMagic-v4.0.3.dmg`（arm64）
+   - **Intel Mac**：下载 `截图大师SnipMagic-v4.0.3-x86_64.dmg`（x86_64）
 2. 打开 dmg，将「截图大师SnipMagic」拖入 `Applications` 文件夹；
 3. **首次启动**：因使用自签名证书，请在「应用程序」中**右键 → 打开**，再点「打开」以通过 Gatekeeper；
 4. 首次使用需授予**屏幕录制**权限（系统会自动引导，授权后重启应用生效）。
@@ -330,7 +333,7 @@ swift run ScreenshotTool
 >
 > **多架构说明**：本机为 Apple Silicon 时，脚本用 `swift build --triple x86_64-apple-macosx14.0.0` 交叉编译 Intel 版本，无需 Intel 机器。Swift 6.4 的 swift build 不支持 `--arch`，必须用 `--triple`；triple 版本号要跟 `Package.swift` 的 `platforms: [.macOS(.v14)]` 对齐。
 >
-> **架构约定**：`dist/截图大师SnipMagic.app` 永远只放 **arm64（M 芯片）** 版本，本机双击即用；只有 dmg 才区分架构（`截图大师SnipMagic-v4.0.2.dmg` = arm64，`截图大师SnipMagic-v4.0.2-x86_64.dmg` = Intel）。非 arm64 的 dmg 在 `/tmp` 临时目录里组装 .app，打完即删，不会污染 `dist/`。
+> **架构约定**：`dist/截图大师SnipMagic.app` 永远只放 **arm64（M 芯片）** 版本，本机双击即用；只有 dmg 才区分架构（`截图大师SnipMagic-v4.0.3.dmg` = arm64，`截图大师SnipMagic-v4.0.3-x86_64.dmg` = Intel）。非 arm64 的 dmg 在 `/tmp` 临时目录里组装 .app，打完即删，不会污染 `dist/`。
 
 ## 项目结构
 

@@ -4,7 +4,10 @@ import AppKit
 /// 黑色主体 + 白色描边，任何底色上都看得清；按 2 倍像素画，Retina 上不发虚。
 enum CustomCursor {
     /// 四向移动十字（上下左右各一个箭头 + 中心小方点）。
-    static let textMove: NSCursor = make(axisLength: 10, rotationDegrees: 0, crossHeads: true, centerDot: true)
+    /// 选区内部、文本框内部、浮动图层内部共用这一个形状。
+    static let move: NSCursor = make(axisLength: 10, rotationDegrees: 0, crossHeads: true, centerDot: true)
+    /// 旧名字，保留给已有调用点。
+    static let textMove = move
     /// "╲" 方向的双箭头（左上角 / 右下角控制点）。
     static let resizeTopLeftBottomRight: NSCursor = make(axisLength: 10, rotationDegrees: 45, crossHeads: false, centerDot: false)
     /// "╱" 方向的双箭头（右上角 / 左下角控制点）。

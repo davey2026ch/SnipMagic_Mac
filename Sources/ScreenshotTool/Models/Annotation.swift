@@ -42,7 +42,7 @@ enum ToolKind: String, CaseIterable {
     var tooltip: String {
         switch self {
         case .select:
-            return "框选：在图上拖出一个框（也用于点选、拖动已有标注与浮动图层）"
+            return "框选：拖出一个框；拖 8 个控制点精确改大小；框内拖动=剪切移动，⌥拖动=复制移动，⌘C/⌘X 复制剪切选区"
         case .view:
             return "查看：只滚动、缩放；进入时把浮动图层与标注「定版」烙进画面（⌘Z 可退回）"
         case .eraseBrush:
@@ -252,6 +252,46 @@ enum SelectionHandle: CaseIterable {
     case bottomLeft, bottom, bottomRight
     case start, end
     case body
+}
+
+/// 选区和浮动图层拖控制点的纯几何规则（不碰 AppKit 事件，方便离屏验证）。
+///
+/// - 只动被拖的那条边 / 那个角，对边（角）原地不动；
+/// - 拖过对边就停在 `minSize`，**不翻成负宽高** —— 负尺寸的 `CGRect`
+///   在绘制、裁剪、`contains` 里的行为都不直观，用户也很难预期。
+enum BoxResize {
+    static func resized(_ start: CGRect, handle: SelectionHandle, pointer: CGPoint,
+                        minSize: CGSize) -> CGRect {
+        let r = start.standardized
+        var minX = r.minX, minY = r.minY, maxX = r.maxX, maxY = r.maxY
+        let minW = max(1, minSize.width)
+        let minH = max(1, minSize.height)
+        switch handle {
+        case .topLeft:
+            minX = min(pointer.x, maxX - minW)
+            minY = min(pointer.y, maxY - minH)
+        case .top:
+            minY = min(pointer.y, maxY - minH)
+        case .topRight:
+            maxX = max(pointer.x, minX + minW)
+            minY = min(pointer.y, maxY - minH)
+        case .left:
+            minX = min(pointer.x, maxX - minW)
+        case .right:
+            maxX = max(pointer.x, minX + minW)
+        case .bottomLeft:
+            minX = min(pointer.x, maxX - minW)
+            maxY = max(pointer.y, minY + minH)
+        case .bottom:
+            maxY = max(pointer.y, minY + minH)
+        case .bottomRight:
+            maxX = max(pointer.x, minX + minW)
+            maxY = max(pointer.y, minY + minH)
+        default:
+            break
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
 }
 
 /// 文本框拖控制点的纯几何规则（不碰 AppKit 事件，方便离屏验证）。

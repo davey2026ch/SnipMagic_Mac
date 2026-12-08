@@ -16,7 +16,7 @@
 
 **截图大师 SnipMagic** 是一款用 Swift 编写的 macOS 原生截图工具：区域截图、滚动长截图、**GIF 屏幕录制**、多页签标注编辑、左右对比、缩放、取色、OCR 文字/表格识别，开箱即用。
 
-![Swift](https://img.shields.io/badge/Swift-5.9%2B-F05138) ![macOS](https://img.shields.io/badge/macOS-14%2B-000000) ![License](https://img.shields.io/badge/License-MIT-green) ![Release](https://img.shields.io/badge/版本-v4.0.3-blue)
+![Swift](https://img.shields.io/badge/Swift-5.9%2B-F05138) ![macOS](https://img.shields.io/badge/macOS-14%2B-000000) ![License](https://img.shields.io/badge/License-MIT-green) ![Release](https://img.shields.io/badge/版本-v4.1.0-blue)
 
 [English](README.en.md) | 简体中文
 
@@ -93,6 +93,13 @@
 - **「查看」= 定版**：点「查看」时会先把画布上的浮动图层与标注**烙进画面**（画布上不再有能拖动的东西），
   只保留滚动 / 缩放；这一步同样可 `⌘Z` 退回。
 
+#### 框选：可精确调大小的选区
+
+- **框选完只是选区**：松开鼠标只留下黑色虚线框 + 8 个黑色控制点，原图不动，不会立刻变成浮动图层。
+- **拖控制点精确改大小**：四角是斜向箭头、四边中点是横 / 竖箭头；拖动时框边显示「宽 × 高 px」，状态栏同步更新，边界自动对齐整数像素。
+- **框内是四向移动十字**：直接拖动 = 剪切移动（原位置留白，松手后成为浮动图层）；按住 `⌥` 拖动 = 复制移动（原位置内容保留）。
+- **浮动图层可继续改大小**：剪 / 复制 / 粘贴出来的图层同样带 8 个控制点，20×10 可以精确拖成 25×15，拖动时同样有实时尺寸角标。
+
 ### 左右对比
 
 把一个页签拖到右侧（或右键菜单 → 与当前页签对比），两张图并排显示：
@@ -116,7 +123,9 @@
 3. 选中图形的包围盒区域（用矩形等工具画的框，自动排除边框线）
 4. 整张图片
 
-`⌘V` 粘贴为可拖动的浮动图层，状态栏会提示复制/粘贴了什么。
+`⌘X` 剪切（清空原位置：选区刷白、删图层 / 形状）；`⌘V` 粘贴为可拖动的浮动图层，状态栏会提示复制 / 剪切 / 粘贴了什么。
+
+应用内复制粘贴**永远不加边框**，并且原尺寸粘贴是**逐像素原样**（落点对齐整数像素、不做重采样）；只有粘贴到外部软件时，才按设置里的「带边框复制」决定是否加外框。
 
 ### 保存
 
@@ -275,8 +284,8 @@
 ### 下载安装（推荐）
 
 1. 前往 [Releases](https://gitee.com/mrpu2020/SnipMagic_Mac/releases) 下载最新 `.dmg`；
-   - **Apple Silicon（M 系列）**：下载 `截图大师SnipMagic-v4.0.3.dmg`（arm64）
-   - **Intel Mac**：下载 `截图大师SnipMagic-v4.0.3-x86_64.dmg`（x86_64）
+   - **Apple Silicon（M 系列）**：下载 `截图大师SnipMagic-v4.1.0.dmg`（arm64）
+   - **Intel Mac**：下载 `截图大师SnipMagic-v4.1.0-x86_64.dmg`（x86_64）
 2. 打开 dmg，将「截图大师SnipMagic」拖入 `Applications` 文件夹；
 3. **首次启动**：因使用自签名证书，macOS 会拦一次 —— 按**开篇「首次打开会被 macOS 拦下」**里的步骤，到 **Mac 的「系统设置」→ 隐私与安全性 → 安全性** 点「仍要打开」；只需做一次；
 4. 首次使用需授予**屏幕录制**权限（系统会自动引导，授权后重启应用生效）。
@@ -347,7 +356,7 @@ swift run ScreenshotTool
 >
 > **多架构说明**：本机为 Apple Silicon 时，脚本用 `swift build --triple x86_64-apple-macosx14.0.0` 交叉编译 Intel 版本，无需 Intel 机器。Swift 6.4 的 swift build 不支持 `--arch`，必须用 `--triple`；triple 版本号要跟 `Package.swift` 的 `platforms: [.macOS(.v14)]` 对齐。
 >
-> **架构约定**：`dist/截图大师SnipMagic.app` 永远只放 **arm64（M 芯片）** 版本，本机双击即用；只有 dmg 才区分架构（`截图大师SnipMagic-v4.0.3.dmg` = arm64，`截图大师SnipMagic-v4.0.3-x86_64.dmg` = Intel）。非 arm64 的 dmg 在 `/tmp` 临时目录里组装 .app，打完即删，不会污染 `dist/`。
+> **架构约定**：`dist/截图大师SnipMagic.app` 永远只放 **arm64（M 芯片）** 版本，本机双击即用；只有 dmg 才区分架构（`截图大师SnipMagic-v4.1.0.dmg` = arm64，`截图大师SnipMagic-v4.1.0-x86_64.dmg` = Intel）。非 arm64 的 dmg 在 `/tmp` 临时目录里组装 .app，打完即删，不会污染 `dist/`。
 
 ## 项目结构
 

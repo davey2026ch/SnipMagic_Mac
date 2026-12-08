@@ -21,7 +21,7 @@ triggered yet — go back to step 1 and double-click the app.
 **GIF screen recording**, multi-tab annotation editing, side-by-side comparison, zooming, a screen colour picker and
 OCR text/table extraction — ready to use out of the box.
 
-![Swift](https://img.shields.io/badge/Swift-5.9%2B-F05138) ![macOS](https://img.shields.io/badge/macOS-14%2B-000000) ![License](https://img.shields.io/badge/License-MIT-green) ![Release](https://img.shields.io/badge/version-v4.0.3-blue)
+![Swift](https://img.shields.io/badge/Swift-5.9%2B-F05138) ![macOS](https://img.shields.io/badge/macOS-14%2B-000000) ![License](https://img.shields.io/badge/License-MIT-green) ![Release](https://img.shields.io/badge/version-v4.1.0-blue)
 
 English | [简体中文](README.md)
 
@@ -83,6 +83,12 @@ document-coordinate de-duplication, so overlapping scroll regions join without g
   a full-screen eyedropper that samples a colour from anywhere on screen.
 - **`⌘C`** copies intelligently: rubber-band selection → selected pasted image → selected
   shape's bounding box → whole image.
+- **Selection is adjustable**: after dragging, the marquee keeps 8 handles — drag them to resize
+  precisely (live `W × H` badge, pixel-aligned edges). Dragging inside cuts and moves the pixels;
+  `⌥`-drag copies instead. `⌘C` / `⌘X` / `⌘V` copy, cut and paste it as a floating layer, which
+  keeps its own 8 handles and can be resized again (e.g. 20×10 → 25×15).
+- In-app copy/paste never adds a border and, at its original size, is pixel-for-pixel identical
+  to the copied region; only pasting into external apps may add the optional border.
 
 ## GIF recording
 
@@ -157,8 +163,8 @@ settings sheet writes the key back.
 ## Installation
 
 1. Download the latest `.dmg` from [Gitee Releases](https://gitee.com/mrpu2020/SnipMagic_Mac/releases):
-   - **Apple Silicon (M series)**: `截图大师SnipMagic-v4.0.3.dmg` (arm64)
-   - **Intel Mac**: `截图大师SnipMagic-v4.0.3-x86_64.dmg` (x86_64)
+   - **Apple Silicon (M series)**: `截图大师SnipMagic-v4.1.0.dmg` (arm64)
+   - **Intel Mac**: `截图大师SnipMagic-v4.1.0-x86_64.dmg` (x86_64)
 2. Open the dmg and drag **截图大师SnipMagic** into `Applications`.
 3. **First launch**: macOS blocks the app once because it is self-signed — follow the steps in
    **"The first launch will be blocked"** at the top: Mac **System Settings → Privacy & Security → Security** →

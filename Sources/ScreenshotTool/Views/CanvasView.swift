@@ -53,7 +53,10 @@ final class CanvasView: NSView {
             // 但撤销/重做会把同一个 tab 再赋一次值 —— 那种情况必须保留，
             // 否则刚恢复出来的涂抹痕迹会被自己抹掉（这正是「撤销对刷子不生效」的成因）。
             if tab !== oldValue {
+                // 涂抹记的是图像坐标，换到另一张图就没意义了；选区同理
+                // （框在 A 图上、切到 B 图还留着，⌘C 会复制到 B 的内容）。
                 clearEraseStrokes()
+                clearSelection()
             }
             updateFrameSize()
             needsDisplay = true
@@ -142,6 +145,11 @@ final class CanvasView: NSView {
     private var isMovingSelection = false
     private var isResizing = false
     private var activeHandle: SelectionHandle = .body
+    /// 选区（虚线框）自己的控制点拖动状态。选区不算文档内容 ——
+    /// 缩放选区**不进撤销栈**，它只决定「下一步复制 / 剪切哪一块」。
+    private var isResizingSelection = false
+    private var selectionResizeStart: CGRect = .zero
+    private var selectionActiveHandle: SelectionHandle = .body
     /// 拖文本框控制点之前的框与字号：拖动过程中每一步都从这个起点算，避免累积误差。
     private var textResizeStart: (box: CGRect, fontSize: CGFloat)?
     private var moveOffset: CGPoint = .zero
@@ -150,13 +158,17 @@ final class CanvasView: NSView {
 
     var onSelectionChanged: ((CGRect) -> Void)?
     var onAnnotationsChanged: (() -> Void)?
+    var onTransientMessage: ((String) -> Void)?
     var onRequestTextInsert: ((CGPoint) -> Void)?
     var onRequestTextEdit: ((Annotation) -> Void)?
     var onStyleChanged: ((EditorStyle) -> Void)?
     var onRequestToolSwitch: ((ToolKind) -> Void)?
 
     private var draggedAnnotation: Annotation?
-    private var annotationDragOrigin: CGPoint = .zero
+    /// 拖动开始时的鼠标位置与标注形状。每一步都从**起点**重算，
+    /// 避免逐帧累加（尤其是图层位置要取整到整数像素，增量累加会越拖越偏）。
+    private var annotationDragStart: CGPoint = .zero
+    private var draggedStartKind: AnnotationKind?
     private var pendingLiftPoint: CGPoint?
 
     override var isFlipped: Bool { true }
@@ -235,9 +247,17 @@ final class CanvasView: NSView {
         selectionStart = nil
         selectionEnd = nil
         isMovingSelection = false
+        isResizingSelection = false
+        selectionResizeStart = .zero
         pendingLiftPoint = nil
         onSelectionChanged?(.zero)
+        if !isDragging { restoreHoverCursor() }
         needsDisplay = true
+    }
+
+    /// 有效选区（至少 1×1 像素）。
+    private var hasMarqueeSelection: Bool {
+        selectionRect.width >= 1 && selectionRect.height >= 1
     }
 
     /// View point → image pixel coordinates.
@@ -294,7 +314,8 @@ final class CanvasView: NSView {
 
         // Selected highlight (view coordinates)
         if let selected = selectedAnnotation {
-            if case .text = selected.kind {
+            switch selected.kind {
+            case .text:
                 // 文本框：虚线框 + 小方块控制点（四角缩放、边中点调宽高、框内拖动）。
                 let box = viewRect(fromPixel: selected.textFrame)
                 let path = NSBezierPath(rect: box)
@@ -303,7 +324,13 @@ final class CanvasView: NSView {
                 NSColor.systemBlue.setStroke()
                 path.stroke()
                 drawTextHandles(for: selected)
-            } else {
+            case .pastedImage:
+                // 浮动图层：和选区用同一套「虚线框 + 黑色控制点」——
+                // 它就是从选区变来的，长相一致用户才知道"还能接着拖 / 缩"。
+                let box = viewRect(fromPixel: selected.boundingBox)
+                drawMarqueeFrame(box)
+                drawMarqueeHandles(for: box)
+            default:
                 let box = viewRect(fromPixel: selected.boundingBox.insetBy(dx: -2, dy: -2))
                 NSColor.systemBlue.withAlphaComponent(0.9).setStroke()
                 let path = NSBezierPath(rect: box)
@@ -313,15 +340,20 @@ final class CanvasView: NSView {
             }
         }
 
-        // Selection rect (select tool rubber band)
+        // Selection rect (select tool rubber band / resizable marquee)
         if selectionRect.width > 0.5 || selectionRect.height > 0.5 {
             let vr = viewRect(fromPixel: selectionRect)
-            let path = NSBezierPath(rect: vr)
-            NSColor.systemBlue.setStroke()
-            path.lineWidth = 1.5
-            path.stroke()
-            NSColor.systemBlue.withAlphaComponent(0.12).setFill()
-            vr.fill()
+            drawMarqueeFrame(vr)
+            if vr.width >= 3, vr.height >= 3 { drawMarqueeHandles(for: vr) }
+            // 拖框 / 缩框时在框边上跟一个尺寸角标 —— 状态栏太远，改尺寸要能当场看数。
+            if isResizingSelection || (isDragging && selectionStart != nil) {
+                drawSizeBadge(for: vr, size: selectionRect.size)
+            }
+        }
+
+        // 浮动图层拖控制点时同样给一个实时尺寸角标（20×10 → 25×15 要看得见）
+        if isResizing, let ann = selectedAnnotation, case .pastedImage(_, let size, _) = ann.kind {
+            drawSizeBadge(for: viewRect(fromPixel: ann.boundingBox), size: size)
         }
 
         // Draft shape while dragging (pixel space via scaled context)
@@ -372,6 +404,107 @@ final class CanvasView: NSView {
                 path.stroke()
             }
         }
+    }
+
+    /// 选区 / 浮动图层的虚线框：先铺一道白线再压黑色虚线，
+    /// 深色和浅色截图上都看得清（纯黑白虚线在白色截图上会"消失"）。
+    private func drawMarqueeFrame(_ box: CGRect) {
+        let r = box.insetBy(dx: -0.5, dy: -0.5)
+        let under = NSBezierPath(rect: r)
+        under.lineWidth = 1
+        NSColor.white.setStroke()
+        under.stroke()
+
+        let dash = NSBezierPath(rect: r)
+        dash.lineWidth = 1
+        dash.setLineDash([4, 4], count: 2, phase: 0)
+        NSColor.black.setStroke()
+        dash.stroke()
+    }
+
+    /// 框上的 8 个控制点（4 角 + 4 边中点）：黑方块 + 白细边，和参考截图一致。
+    /// 参数是**视图坐标**里的框。
+    private func drawMarqueeHandles(for box: CGRect) {
+        let side = Self.marqueeHandleSide
+        for p in Self.marqueePoints(in: box) {
+            let r = NSRect(x: (p.x - side / 2).rounded(), y: (p.y - side / 2).rounded(),
+                           width: side, height: side)
+            let outer = NSBezierPath(rect: r)
+            NSColor.white.setFill()
+            outer.fill()
+            let inner = NSBezierPath(rect: r.insetBy(dx: 0.5, dy: 0.5))
+            NSColor.black.setFill()
+            inner.fill()
+        }
+    }
+
+    /// 拖框 / 缩框时跟在框右下角的 "宽 × 高 px" 角标。
+    private func drawSizeBadge(for box: CGRect, size: CGSize) {
+        let text = "\(Int(size.width.rounded())) × \(Int(size.height.rounded())) px"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let size = (text as NSString).size(withAttributes: attrs)
+        let pad = NSSize(width: 5, height: 3)
+        let badge = NSSize(width: ceil(size.width) + pad.width * 2, height: ceil(size.height) + pad.height * 2)
+
+        var origin = CGPoint(x: box.maxX + 6, y: box.maxY + 6)
+        if origin.x + badge.width > bounds.maxX { origin.x = box.minX - 6 - badge.width }
+        if origin.y + badge.height > bounds.maxY { origin.y = box.minY - 6 - badge.height }
+        origin.x = max(2, min(origin.x, bounds.maxX - badge.width - 2))
+        origin.y = max(2, min(origin.y, bounds.maxY - badge.height - 2))
+
+        let bg = NSBezierPath(roundedRect: NSRect(origin: origin, size: badge), xRadius: 3, yRadius: 3)
+        NSColor.black.withAlphaComponent(0.75).setFill()
+        bg.fill()
+        (text as NSString).draw(at: CGPoint(x: origin.x + pad.width, y: origin.y + pad.height),
+                                withAttributes: attrs)
+    }
+
+    /// 8 个控制点的顺序（与 `SelectionHandle` 一一对应）。
+    private static let marqueeHandles: [SelectionHandle] = [
+        .topLeft, .top, .topRight, .left, .right, .bottomLeft, .bottom, .bottomRight
+    ]
+
+    private static let marqueeHandleSide: CGFloat = 6
+
+    /// 视图坐标框上 8 个控制点的位置（顺序同 `marqueeHandles`）。
+    private static func marqueePoints(in box: CGRect) -> [CGPoint] {
+        [
+            CGPoint(x: box.minX, y: box.minY),
+            CGPoint(x: box.midX, y: box.minY),
+            CGPoint(x: box.maxX, y: box.minY),
+            CGPoint(x: box.minX, y: box.midY),
+            CGPoint(x: box.maxX, y: box.midY),
+            CGPoint(x: box.minX, y: box.maxY),
+            CGPoint(x: box.midX, y: box.maxY),
+            CGPoint(x: box.maxX, y: box.maxY)
+        ]
+    }
+
+    /// 图像坐标里选区的 8 个控制点（顺序同 `marqueeHandles`）。
+    private func marqueeHandlePoints() -> [CGPoint] {
+        Self.marqueePoints(in: selectionRect)
+    }
+
+    /// 命中选区的哪个控制点。阈值按屏幕点算 → 缩放到任何比例下都"好点"；
+    /// 选区很小时按短边收窄，保证中间总留得下一块能拖动的位置
+    /// （20×10 像素这种小框，8pt 的命中半径会把整块都盖住，就再也拖不动了）。
+    /// 多个点重叠时取最近的那个。
+    private func hitSelectionHandle(at p: CGPoint) -> SelectionHandle? {
+        guard hasMarqueeSelection else { return nil }
+        let points = marqueeHandlePoints()
+        let minSidePoints = min(selectionRect.width, selectionRect.height) / displayScale
+        let thresholdPoints = min(8.0, max(1.5, minSidePoints / 2 - 0.5))
+        let threshold = thresholdPoints * displayScale
+        var best: (handle: SelectionHandle, distance: CGFloat)?
+        for (i, hp) in points.enumerated() where i < Self.marqueeHandles.count {
+            let d = hypot(p.x - hp.x, p.y - hp.y)
+            guard d <= threshold else { continue }
+            if best == nil || d < best!.distance { best = (Self.marqueeHandles[i], d) }
+        }
+        return best?.handle
     }
 
     private func drawHandles(for ann: Annotation) {
@@ -553,6 +686,13 @@ final class CanvasView: NSView {
         }
 
         if style.tool == .select {
+            // 0) 选区自己的 8 个控制点：先把"要处理的区域"精确调好，再谈复制 / 剪切。
+            if let handle = hitSelectionHandle(at: p) {
+                isResizingSelection = true
+                selectionActiveHandle = handle
+                selectionResizeStart = selectionRect
+                return
+            }
             // 1) Resize selected annotation via handles
             if selectedAnnotation != nil, let handle = hitHandle(at: p) {
                 // 缩放也是一步可撤销的操作，落手前先压快照。
@@ -624,31 +764,36 @@ final class CanvasView: NSView {
 
     private func beginAnnotationDrag(_ ann: Annotation, at p: CGPoint) {
         draggedAnnotation = ann
-        annotationDragOrigin = p
+        draggedStartKind = ann.kind
+        annotationDragStart = p
         pushUndo()
         isDragging = true
     }
 
-    /// Convert the current selection into a floating pasted layer and start dragging it
-    /// (cut-style: the original position is baked white into the base image — NOT a
-    /// separate movable white rectangle; undo restores both).
-    private func beginFloatingSelectionMove(at p: CGPoint) {
+    /// Convert the current selection into a floating pasted layer and start dragging it.
+    ///
+    /// 默认是**剪切移动**（原位置刷白烘焙进底图，⌘Z 一起退回）；
+    /// 按住 ⌥ 拖动则是**复制移动** —— 原位置的像素和标注都原样留着。
+    /// - Parameter copying: true = 复制（保留原位），false = 剪切（原位刷白）。
+    private func beginFloatingSelectionMove(at p: CGPoint, copying: Bool) {
+        let rect = selectionRect.integral
         guard let tab = tab,
-              selectionRect.width > 2, selectionRect.height > 2,
-              let region = tab.renderRegion(selectionRect) else { return }
+              rect.width > 2, rect.height > 2,
+              let region = tab.renderRegion(rect) else { return }
 
         onWillMutate?()
-        let origin = selectionRect.origin
+        let origin = rect.origin
         let size = CGSize(width: region.width, height: region.height)
-        let rect = selectionRect.standardized
 
-        // Destructive cut: fill the original position with white straight into
-        // the base bitmap. Vector shapes fully inside the selection were already
-        // captured into the floating layer — drop them so they don't reappear
-        // once the layer moves away.
-        tab.annotations.removeAll { rect.contains($0.boundingBox) }
-        if let filled = Self.bakedWhiteFill(in: rect, of: tab.baseImage) {
-            tab.baseImage = filled
+        if !copying {
+            // Destructive cut: fill the original position with white straight into
+            // the base bitmap. Vector shapes fully inside the selection were already
+            // captured into the floating layer — drop them so they don't reappear
+            // once the layer moves away.
+            tab.annotations.removeAll { rect.contains($0.boundingBox) }
+            if let filled = Self.bakedWhiteFill(in: rect, of: tab.baseImage) {
+                tab.baseImage = filled
+            }
         }
 
         let ann = Annotation(
@@ -659,12 +804,18 @@ final class CanvasView: NSView {
         tab.annotations.append(ann)
         tab.markUnsaved()
 
+        // 先标成"拖动中"：clearSelection 会顺手把光标还原成箭头，
+        // 拖动途中那样看着像"没抓住"，这里要保住四向移动光标。
+        isDragging = true
         clearSelection()
         selectedAnnotation = ann
         draggedAnnotation = ann
-        annotationDragOrigin = p
-        isDragging = true
+        draggedStartKind = ann.kind
+        annotationDragStart = p
         onAnnotationsChanged?()
+        onTransientMessage?(copying
+            ? "已复制选区为浮动图层：拖动放置，松手后还能拖控制点改大小"
+            : "已剪切选区为浮动图层：原位置已清空，拖动放置，松手后还能拖控制点改大小")
         needsDisplay = true
     }
 
@@ -707,13 +858,15 @@ final class CanvasView: NSView {
         // y-flip would invert the bitmap — convert top-left coords instead.
         ctx.interpolationQuality = .high
         ctx.draw(tab.baseImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let rect = CGRect(origin: origin, size: size).integral
         let cgRect = CGRect(
-            x: origin.x,
-            y: h - origin.y - size.height,
-            width: size.width,
-            height: size.height
+            x: rect.minX,
+            y: h - rect.minY - rect.height,
+            width: rect.width,
+            height: rect.height
         )
-        ctx.draw(image, in: cgRect)
+        // 走统一入口：1:1 时最近邻，避免四周多出一圈亮线。
+        AnnotationRenderer.drawPastedImage(image, in: cgRect, ctx: ctx, flipped: false)
 
         if let newBase = ctx.makeImage() {
             tab.baseImage = newBase
@@ -737,34 +890,46 @@ final class CanvasView: NSView {
         if style.tool == .view { return }
 
         if style.tool == .select {
+            if isResizingSelection {
+                resizeSelection(to: p)
+                return
+            }
             if isResizing, selectedAnnotation != nil {
                 resizeSelected(to: p)
                 needsDisplay = true
                 return
             }
-            if let ann = draggedAnnotation {
-                let dx = p.x - annotationDragOrigin.x
-                let dy = p.y - annotationDragOrigin.y
-                translate(ann, by: CGPoint(x: dx, y: dy))
-                annotationDragOrigin = p
+            if let ann = draggedAnnotation, let startKind = draggedStartKind {
+                let delta = CGPoint(x: p.x - annotationDragStart.x, y: p.y - annotationDragStart.y)
+                ann.kind = Self.translated(startKind, by: delta)
+                tab?.markUnsaved()
                 needsDisplay = true
                 return
             }
             if let pending = pendingLiftPoint {
-                // Real drag inside the selection lifts the pixels (cut-move).
+                // Real drag inside the selection lifts the pixels (cut-move);
+                // with ⌥ held it duplicates instead (copy-move).
                 if hypot(p.x - pending.x, p.y - pending.y) > 4 {
+                    // ⌥ 拖动 = 复制（原位置保留），否则是剪切。
+                    let copying = event.modifierFlags.contains(.option)
                     pendingLiftPoint = nil
-                    beginFloatingSelectionMove(at: pending)
+                    beginFloatingSelectionMove(at: pending, copying: copying)
                 }
                 return
             }
             if let s = selectionStart {
                 selectionEnd = p
-                selectionRect = CGRect(
+                var rect = Self.pixelAligned(CGRect(
                     x: min(s.x, p.x), y: min(s.y, p.y),
                     width: abs(p.x - s.x), height: abs(p.y - s.y)
-                )
-                onSelectionChanged?(selectionRect)
+                ))
+                // 从画布留白处起手 / 拖出画面时，选区夹回图片范围内。
+                if let tab {
+                    let clipped = rect.intersection(CGRect(origin: .zero, size: tab.pixelSize))
+                    if clipped.width >= 1, clipped.height >= 1 { rect = clipped }
+                }
+                selectionRect = rect
+                onSelectionChanged?(rect)
                 needsDisplay = true
             }
             return
@@ -792,12 +957,14 @@ final class CanvasView: NSView {
         defer {
             isDragging = false
             isResizing = false
+            isResizingSelection = false
             isMovingSelection = false
             draggedAnnotation = nil
+            draggedStartKind = nil
             textResizeStart = nil
-            if style.tool == .select, case .text = selectedAnnotation?.kind {
-                // 松手后鼠标可能已经离开控制点：按当前位置把光标改回去。
-                updateTextCursor(at: imagePoint(from: event))
+            // 松手后鼠标可能已经离开控制点：按当前位置把光标改回去。
+            if style.tool == .select, !eraseBrushActive {
+                updateHoverCursor(at: imagePoint(from: event))
             }
         }
 
@@ -862,36 +1029,62 @@ final class CanvasView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        updateTextCursor(at: imagePoint(from: event))
+        updateHoverCursor(at: imagePoint(from: event))
     }
 
-    /// 鼠标悬停在选中的文本框上时换光标：
-    /// 四角 = 斜向缩放箭头，四边中点 = 横 / 竖双向箭头，框内 = 四向移动十字；其它位置还原。
-    private func updateTextCursor(at p: CGPoint) {
-        guard eraseBrushActive == false, style.tool == .select,
-              let ann = selectedAnnotation, case .text = ann.kind else {
-            // 选中没了（删除 / 取消选中）而鼠标没动：把之前换过的光标还原，免得一直保持斜箭头。
-            // 擦除刷有自己的光标（十字），交给它，这里不插手。
-            if textCursorActive {
-                textCursorActive = false
-                if !eraseBrushActive { NSCursor.arrow.set() }
-            }
+    /// 鼠标悬停时的光标：选区 / 浮动图层 / 标注的控制点 → 缩放箭头；
+    /// 框内 → 四向移动十字；其它位置 → 还原系统箭头。
+    ///
+    /// 判定顺序和 `mouseDown` 保持一致，光标才不会"骗人"：
+    /// 看到斜箭头按下去，真的就是在缩放。
+    private func updateHoverCursor(at p: CGPoint) {
+        guard !eraseBrushActive, style.tool == .select else {
+            restoreHoverCursor()
             return
         }
-        if let handle = hitHandle(at: p) {
+
+        // 1) 选区的 8 个控制点
+        if let handle = hitSelectionHandle(at: p) {
             Self.cursor(forTextHandle: handle).set()
-            textCursorActive = true
-        } else if ann.textFrame.insetBy(dx: -4, dy: -4).contains(p) {
-            CustomCursor.textMove.set()
-            textCursorActive = true
-        } else {
-            textCursorActive = false
-            NSCursor.arrow.set()
+            hoverCursorActive = true
+            return
         }
+        // 2) 选中标注的控制点（优先于"选区内部"：两者重叠时按下真正生效的是前者）
+        if let ann = selectedAnnotation, let handle = hitHandle(at: p) {
+            switch ann.kind {
+            case .arrow, .line:
+                NSCursor.crosshair.set()
+            default:
+                Self.cursor(forTextHandle: handle).set()
+            }
+            hoverCursorActive = true
+            return
+        }
+        // 3) 选区内部：拖动 = 剪切 / ⌥ 复制，松手后成浮动图层
+        if hasMarqueeSelection, selectionRect.insetBy(dx: -1, dy: -1).contains(p) {
+            CustomCursor.move.set()
+            hoverCursorActive = true
+            return
+        }
+        // 4) 选中标注内部：移动
+        if let ann = selectedAnnotation, ann.contains(p) {
+            CustomCursor.move.set()
+            hoverCursorActive = true
+            return
+        }
+        restoreHoverCursor()
     }
 
-    /// 当前光标是不是被我们换成文本框专用的形状了（用来在选中消失后还原）。
-    private var textCursorActive = false
+    /// 把之前换过的光标还原（选区 / 选中消失而鼠标没动时尤其需要）。
+    private func restoreHoverCursor() {
+        guard hoverCursorActive else { return }
+        hoverCursorActive = false
+        // 擦除刷有自己的十字光标（cursor rect），别把它顶掉。
+        if !eraseBrushActive { NSCursor.arrow.set() }
+    }
+
+    /// 当前光标是不是被我们换成专用形状了。
+    private var hoverCursorActive = false
 
     static func cursor(forTextHandle handle: SelectionHandle) -> NSCursor {
         switch handle {
@@ -925,7 +1118,9 @@ final class CanvasView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {}
-    override func mouseExited(with event: NSEvent) {}
+    override func mouseExited(with event: NSEvent) {
+        restoreHoverCursor()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -948,25 +1143,57 @@ final class CanvasView: NSView {
         guard let ann = selectedAnnotation else { return nil }
         let box = ann.boundingBox
         let pts = handlePoints(for: ann, box: box)
-        // Threshold scales a bit with backing so hit targets stay usable in points.
-        let threshold = max(10.0, 6.0 * pixelScale)
+        // 箭头 / 直线只有两端两个点，用固定的 8pt 命中半径。
+        let pointThreshold = 8.0 * displayScale
         if case .arrow = ann.kind {
-            if hypot(point.x - pts[0].x, point.y - pts[0].y) < threshold { return .start }
-            if hypot(point.x - pts[1].x, point.y - pts[1].y) < threshold { return .end }
+            if hypot(point.x - pts[0].x, point.y - pts[0].y) < pointThreshold { return .start }
+            if hypot(point.x - pts[1].x, point.y - pts[1].y) < pointThreshold { return .end }
             return nil
         }
         if case .line = ann.kind {
-            if hypot(point.x - pts[0].x, point.y - pts[0].y) < threshold { return .start }
-            if hypot(point.x - pts[1].x, point.y - pts[1].y) < threshold { return .end }
+            if hypot(point.x - pts[0].x, point.y - pts[0].y) < pointThreshold { return .start }
+            if hypot(point.x - pts[1].x, point.y - pts[1].y) < pointThreshold { return .end }
             return nil
         }
+        // 小图层（比如 20×10）的 8 个点会互相盖住：命中半径按短边收窄，
+        // 并**取最近的那个点** —— 否则拖右下角会先命中右边中点，只改宽不改高。
+        let minSidePoints = min(box.width, box.height) / displayScale
+        let thresholdPoints = min(8.0, max(2.0, minSidePoints / 2 - 0.5))
+        let threshold = thresholdPoints * displayScale
         let handles: [SelectionHandle] = [.topLeft, .top, .topRight, .left, .right, .bottomLeft, .bottom, .bottomRight]
+        var best: (handle: SelectionHandle, distance: CGFloat)?
         for (i, p) in pts.enumerated() where i < handles.count {
-            if abs(point.x - p.x) < threshold && abs(point.y - p.y) < threshold {
-                return handles[i]
-            }
+            let d = hypot(point.x - p.x, point.y - p.y)
+            guard d <= threshold else { continue }
+            if best == nil || d < best!.distance { best = (handles[i], d) }
         }
-        return nil
+        return best?.handle
+    }
+
+    /// 选区边界对齐整数像素（框选 / 缩框都走这里）。
+    /// 状态栏的 "W × H" 于是就等于真正会被复制 / 剪切的像素数，
+    /// 也不会因为半个像素的落点让贴图重采样。
+    private static func pixelAligned(_ rect: CGRect) -> CGRect {
+        let minX = rect.minX.rounded()
+        let minY = rect.minY.rounded()
+        let maxX = rect.maxX.rounded()
+        let maxY = rect.maxY.rounded()
+        return CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+    }
+
+    /// 拖动选区的控制点：只动被拖的边 / 角，并且不越出图像边界。
+    /// 选区本身不是文档内容，所以这里**不压撤销快照**（它只决定下一步处理哪一块）。
+    private func resizeSelection(to point: CGPoint) {
+        var r = BoxResize.resized(selectionResizeStart, handle: selectionActiveHandle,
+                                  pointer: point, minSize: CGSize(width: 2, height: 2))
+        if let tab {
+            let bounds = CGRect(origin: .zero, size: tab.pixelSize)
+            let clipped = r.intersection(bounds)
+            if clipped.width >= 2, clipped.height >= 2 { r = clipped }
+        }
+        selectionRect = Self.pixelAligned(r)
+        onSelectionChanged?(selectionRect)
+        needsDisplay = true
     }
 
     private func resizeSelected(to point: CGPoint) {
@@ -987,8 +1214,12 @@ final class CanvasView: NSView {
         case .solidEllipse(let r):
             ann.kind = .solidEllipse(rect: applyResize(r, to: point))
         case .pastedImage(let origin, let size, let image):
-            var r = CGRect(origin: origin, size: size)
-            r = applyResize(r, to: point)
+            // 浮动图层（从选区剪 / 复制来的）：和选区同一套规则，最小 8×8，
+            // 拖过头不翻面 —— 20×10 拖成 25×15 这种精确改尺寸是它的主要用途。
+            // 边与边都落在整数像素上（尺寸 = 25×15 而不是 24.7×15.2），
+            // 这样内容不需要重新采样，也不会在周围出现细亮线。
+            let r = BoxResize.resized(CGRect(origin: origin, size: size), handle: activeHandle,
+                                      pointer: point, minSize: CGSize(width: 8, height: 8)).integral
             ann.kind = .pastedImage(origin: r.origin, size: r.size, image: image)
         case .text(let origin, let box, let content, let fontSize, let bold, let background):
             let start = textResizeStart ?? (CGRect(origin: origin, size: box), fontSize)
@@ -1037,35 +1268,39 @@ final class CanvasView: NSView {
         return r
     }
 
-    private func translate(_ ann: Annotation, by delta: CGPoint) {
-        switch ann.kind {
+    /// 平移一个标注形状。纯函数 —— 拖动时每帧都从**起始形状**重算，
+    /// 不会因为逐帧取整（图层落点必须对齐整数像素）而越拖越偏。
+    private static func translated(_ kind: AnnotationKind, by delta: CGPoint) -> AnnotationKind {
+        switch kind {
         case .arrow(let s, let e):
-            ann.kind = .arrow(start: CGPoint(x: s.x + delta.x, y: s.y + delta.y),
-                              end: CGPoint(x: e.x + delta.x, y: e.y + delta.y))
+            return .arrow(start: CGPoint(x: s.x + delta.x, y: s.y + delta.y),
+                          end: CGPoint(x: e.x + delta.x, y: e.y + delta.y))
         case .line(let s, let e):
-            ann.kind = .line(start: CGPoint(x: s.x + delta.x, y: s.y + delta.y),
-                             end: CGPoint(x: e.x + delta.x, y: e.y + delta.y))
+            return .line(start: CGPoint(x: s.x + delta.x, y: s.y + delta.y),
+                         end: CGPoint(x: e.x + delta.x, y: e.y + delta.y))
         case .pen(let points):
-            ann.kind = .pen(points: points.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) })
+            return .pen(points: points.map { CGPoint(x: $0.x + delta.x, y: $0.y + delta.y) })
         case .rect(let r, let rounded):
-            ann.kind = .rect(rect: r.offsetBy(dx: delta.x, dy: delta.y), rounded: rounded)
+            return .rect(rect: r.offsetBy(dx: delta.x, dy: delta.y), rounded: rounded)
         case .ellipse(let r):
-            ann.kind = .ellipse(rect: r.offsetBy(dx: delta.x, dy: delta.y))
+            return .ellipse(rect: r.offsetBy(dx: delta.x, dy: delta.y))
         case .solidRect(let r, let rounded):
-            ann.kind = .solidRect(rect: r.offsetBy(dx: delta.x, dy: delta.y), rounded: rounded)
+            return .solidRect(rect: r.offsetBy(dx: delta.x, dy: delta.y), rounded: rounded)
         case .solidEllipse(let r):
-            ann.kind = .solidEllipse(rect: r.offsetBy(dx: delta.x, dy: delta.y))
+            return .solidEllipse(rect: r.offsetBy(dx: delta.x, dy: delta.y))
         case .text(let o, let box, let c, let fs, let b, let bg):
-            ann.kind = .text(origin: CGPoint(x: o.x + delta.x, y: o.y + delta.y),
-                             size: box, content: c, fontSize: fs, bold: b, backgroundColor: bg)
+            return .text(origin: CGPoint(x: o.x + delta.x, y: o.y + delta.y),
+                         size: box, content: c, fontSize: fs, bold: b, backgroundColor: bg)
         case .number(let c, let v):
-            ann.kind = .number(center: CGPoint(x: c.x + delta.x, y: c.y + delta.y), value: v)
+            return .number(center: CGPoint(x: c.x + delta.x, y: c.y + delta.y), value: v)
         case .pastedImage(let o, let s, let img):
-            ann.kind = .pastedImage(origin: CGPoint(x: o.x + delta.x, y: o.y + delta.y), size: s, image: img)
+            // 图层位置对齐到整数像素：带小数的落点会让整块图重新采样，
+            // 四周出现一圈更亮的细线（应用内复制粘贴时最明显）。
+            let origin = CGPoint(x: (o.x + delta.x).rounded(), y: (o.y + delta.y).rounded())
+            return .pastedImage(origin: origin, size: s, image: img)
         case .mosaic(let r, let cell, let snap):
-            ann.kind = .mosaic(rect: r.offsetBy(dx: delta.x, dy: delta.y), cellSize: cell, snapshot: snap)
+            return .mosaic(rect: r.offsetBy(dx: delta.x, dy: delta.y), cellSize: cell, snapshot: snap)
         }
-        tab?.markUnsaved()
     }
 
     private func pushUndo() {
@@ -1365,7 +1600,8 @@ final class CanvasView: NSView {
                     // 新图层是一步可撤销的操作，落笔前先压快照。
                     self.onWillMutate?()
                     let ann = Annotation(
-                        kind: .pastedImage(origin: subject.origin,
+                        kind: .pastedImage(origin: CGPoint(x: subject.origin.x.rounded(),
+                                                          y: subject.origin.y.rounded()),
                                            size: subject.size,
                                            image: subject.image),
                         color: self.style.color,
@@ -1488,7 +1724,9 @@ final class CanvasView: NSView {
             // A floating pasted layer (e.g. a cut-moved selection) copies its
             // OWN pixels — excluding it would copy the white patch underneath.
             if case .pastedImage(_, let size, let image) = ann.kind {
-                ClipboardService.writeImage(image)
+                // 图层可能被拖过控制点改大小 —— 复制要拿"现在看到的那一块"。
+                let out = Self.scaledImage(image, to: size) ?? image
+                ClipboardService.writeImage(out)
                 return "已复制选中图层 \(Int(size.width)) × \(Int(size.height)) 像素（⌘V 可粘贴）"
             }
             let box = ann.boundingBox.integral
@@ -1506,28 +1744,115 @@ final class CanvasView: NSView {
         return nil
     }
 
+    /// 把图层位图缩放到当前显示尺寸（图层被拖控制点改过大小后，
+    /// 复制 / 剪切要拿到"现在看到的那一块"，而不是原始像素）。
+    static func scaledImage(_ image: CGImage, to size: CGSize) -> CGImage? {
+        let w = max(1, Int(size.width.rounded()))
+        let h = max(1, Int(size.height.rounded()))
+        if abs(CGFloat(image.width) - CGFloat(w)) < 1, abs(CGFloat(image.height) - CGFloat(h)) < 1 {
+            return image
+        }
+        guard let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
+    }
+
+    /// 剪切到剪贴板：复制之后把原位置清空。
+    ///
+    /// 三种作用对象各有各的"清空"语义：
+    /// - 选区：框内像素刷白，完整落在框内的矢量标注一起带走（和拖动剪切一致）；
+    /// - 浮动图层：删掉这个图层；
+    /// - 选中形状：只删形状本身，不刷白（刷白会把底图内容也擦掉）。
+    ///
+    /// 清像素 / 删标注都会动文档，所以先压一次撤销快照；选区只是"框"，不进撤销栈。
+    @discardableResult
+    func cutSelectionToClipboard() -> String? {
+        guard let tab else { return nil }
+
+        if hasMarqueeSelection, selectionRect.width > 2, selectionRect.height > 2,
+           let region = tab.renderRegion(selectionRect) {
+            let rect = selectionRect.integral
+            onWillMutate?()
+            tab.annotations.removeAll { rect.contains($0.boundingBox) }
+            if let filled = Self.bakedWhiteFill(in: rect, of: tab.baseImage) {
+                tab.baseImage = filled
+            }
+            ClipboardService.writeImage(region)
+            tab.markUnsaved()
+            selectedAnnotation = nil
+            clearSelection()
+            onAnnotationsChanged?()
+            needsDisplay = true
+            return "已剪切选区 \(Int(region.width)) × \(Int(region.height)) 像素（原位置已清空，⌘V 粘贴成可拖动图层）"
+        }
+
+        if let ann = selectedAnnotation {
+            if case .pastedImage(_, let size, let image) = ann.kind {
+                onWillMutate?()
+                ClipboardService.writeImage(Self.scaledImage(image, to: size) ?? image)
+                tab.annotations.removeAll { $0.id == ann.id }
+                selectedAnnotation = nil
+                tab.markUnsaved()
+                onAnnotationsChanged?()
+                needsDisplay = true
+                return "已剪切选中图层 \(Int(size.width)) × \(Int(size.height)) 像素（⌘V 可重新粘贴）"
+            }
+            let box = ann.boundingBox.integral
+            if box.width >= 2, box.height >= 2, let region = tab.renderRegion(box, excluding: ann) {
+                onWillMutate?()
+                ClipboardService.writeImage(region)
+                tab.annotations.removeAll { $0.id == ann.id }
+                selectedAnnotation = nil
+                tab.markUnsaved()
+                onAnnotationsChanged?()
+                needsDisplay = true
+                return "已剪切选中图形所在区域 \(Int(region.width)) × \(Int(region.height)) 像素（图形已删除）"
+            }
+        }
+        return nil
+    }
+
+    /// 粘贴落点（图像像素，**一定是整数**）。
+    ///
+    /// 有选区：从选区左上角错开 24px 放下（原地粘贴看起来像没反应）；
+    /// 没选区：放在画面 1/4 处。两头都夹进画布。
+    /// 对齐整数像素是硬要求 —— 带小数的落点会让整块图重新采样，
+    /// 四周多出一圈更亮的细线、图里的字也会发虚（应用内复制粘贴时最明显）。
+    static func pasteOrigin(selection: CGRect, imageSize: CGSize, canvasSize: CGSize) -> CGPoint {
+        let maxX = max(0, canvasSize.width - imageSize.width)
+        let maxY = max(0, canvasSize.height - imageSize.height)
+        if selection.width > 2, selection.height > 2 {
+            return CGPoint(x: min((selection.minX + 24).rounded(), maxX),
+                           y: min((selection.minY + 24).rounded(), maxY))
+        }
+        return CGPoint(x: min((canvasSize.width / 4).rounded(), maxX),
+                       y: min((canvasSize.height / 4).rounded(), maxY))
+    }
+
     /// Paste the clipboard image as a floating, draggable layer. With an active
     /// selection the copy lands slightly offset from the selection (not exactly
     /// on top — pasting in place made it look like nothing happened); without a
     /// selection it lands near the image center. Returns a feedback message.
     @discardableResult
     func pasteFromClipboard() -> String? {
-        guard let tab, let img = ClipboardService.readImage() else { return nil }
+        guard let img = ClipboardService.readImage() else { return nil }
+        return pasteImage(img)
+    }
+
+    /// 把一张现成的图贴成浮动图层（应用内 ⌘V / 外部剪贴板都走这里）。
+    /// 落点一律对齐整数像素，尺寸就是位图尺寸 —— 1:1 贴图不做任何重采样。
+    @discardableResult
+    func pasteImage(_ img: CGImage) -> String? {
+        guard let tab else { return nil }
         onWillMutate?()
         let imgSize = CGSize(width: img.width, height: img.height)
-        // Place at former selection origin (offset so the copy is visible),
-        // else near center — and leave the paste selected.
-        let origin: CGPoint
-        if selectionRect.width > 2 {
-            let maxX = max(0, tab.pixelSize.width - imgSize.width)
-            let maxY = max(0, tab.pixelSize.height - imgSize.height)
-            origin = CGPoint(
-                x: min(selectionRect.origin.x + 24, maxX),
-                y: min(selectionRect.origin.y + 24, maxY)
-            )
-        } else {
-            origin = CGPoint(x: tab.pixelSize.width / 4, y: tab.pixelSize.height / 4)
-        }
+        let origin = Self.pasteOrigin(selection: selectionRect, imageSize: imgSize,
+                                      canvasSize: tab.pixelSize)
         clearSelection()
         let ann = Annotation(
             kind: .pastedImage(origin: origin, size: imgSize, image: img),

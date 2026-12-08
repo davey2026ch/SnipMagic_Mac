@@ -193,6 +193,10 @@ final class EditorViewController: NSViewController {
                 self.paste()
                 return nil
             }
+            if cmd && event.charactersIgnoringModifiers == "x" {
+                self.cutSelection()
+                return nil
+            }
             if cmd && event.charactersIgnoringModifiers == "z" {
                 if flags.contains(.shift) { self.doRedo() } else { self.doUndo() }
                 return nil
@@ -884,6 +888,9 @@ final class EditorViewController: NSViewController {
         }
         canvas.onSelectionChanged = { [weak self] rect in
             self?.refreshStatus(selection: rect)
+        }
+        canvas.onTransientMessage = { [weak self] message in
+            self?.flashStatus(message)
         }
         canvas.onRequestToolSwitch = { [weak self] tool in
             guard let self else { return }
@@ -1879,6 +1886,13 @@ final class EditorViewController: NSViewController {
         }
     }
 
+    /// ⌘X：复制 + 清空原位置（选区刷白 / 删浮动图层 / 删形状）。
+    func cutSelection() {
+        if let msg = canvas.cutSelectionToClipboard() {
+            flashStatus(msg)
+        }
+    }
+
     func paste() {
         if let msg = canvas.pasteFromClipboard() {
             flashStatus(msg)
@@ -2334,8 +2348,15 @@ final class EditorViewController: NSViewController {
             let logicalW = Int((size.width / scale).rounded())
             let logicalH = Int((size.height / scale).rounded())
             var text = "图片 \(Int(size.width)) × \(Int(size.height)) 像素    显示 \(logicalW) × \(logicalH) 点（1:1，不放大）"
-            if let sel = selection, sel.width > 1 {
-                text += "    选区 \(Int(sel.width)) × \(Int(sel.height))"
+            // 没显式传选区时读画布当前的选区 —— 拖控制点改完大小、松手后，
+            // 状态栏里还留着"选区 20 × 10"，不用再去框一次才知道尺寸。
+            let sel = selection ?? canvas.selectionRect
+            if sel.width > 1 {
+                text += "    选区 \(Int(sel.width.rounded())) × \(Int(sel.height.rounded()))"
+            } else if let ann = canvas.selectedAnnotation,
+                      case .pastedImage(_, let layerSize, _) = ann.kind {
+                // 浮动图层被选中 / 拖动缩放时，状态栏跟着报它的实时尺寸。
+                text += "    图层 \(Int(layerSize.width.rounded())) × \(Int(layerSize.height.rounded()))"
             }
             if let cid = compareTabID, let ctab = tabs.first(where: { $0.id == cid }) {
                 text += "    对比中：\(ctab.displayTitle)"
@@ -2360,6 +2381,10 @@ final class EditorViewController: NSViewController {
         }
         if cmd && event.charactersIgnoringModifiers == "v" {
             paste()
+            return
+        }
+        if cmd && event.charactersIgnoringModifiers == "x" {
+            cutSelection()
             return
         }
         if cmd && event.charactersIgnoringModifiers == "z" {

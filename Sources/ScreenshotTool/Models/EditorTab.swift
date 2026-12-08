@@ -99,8 +99,9 @@ final class EditorTab {
                     width: imgSize.width,
                     height: imgSize.height
                 )
-                ctx.interpolationQuality = .high
-                ctx.draw(image, in: cgRect)
+                // 1:1 时不插值：高质量缩放在边缘会采到图外（透明），
+                // 四周就多出一圈发亮的细线、字也发虚。
+                AnnotationRenderer.drawPastedImage(image, in: cgRect, ctx: ctx, flipped: false)
             case .mosaic(let rect, _, let snapshot):
                 let r = rect.standardized
                 let cgRect = CGRect(x: r.minX, y: size.height - r.maxY, width: r.width, height: r.height)
@@ -207,8 +208,32 @@ enum AnnotationRenderer {
             let imgRect = rect.standardized
             NSImage(cgImage: snapshot, size: imgRect.size).draw(in: imgRect)
         case .pastedImage(let origin, let size, let image):
-            NSImage(cgImage: image, size: size).draw(in: CGRect(origin: origin, size: size))
+            // 与画布走同一个入口：1:1 时最近邻、不采到图外，保证贴进来的像素和剪贴板里的一模一样。
+            AnnotationRenderer.drawPastedImage(
+                image, in: CGRect(origin: origin, size: size), ctx: ctx, flipped: flipped)
         }
+    }
+
+    /// 位图图层（粘贴 / 剪切选区 / 抠图结果）统一从这里画。
+    ///
+    /// 两件必须做的事：
+    /// 1. **1:1 时用最近邻**（`interpolationQuality = .none`）—— 高质量缩放在
+    ///    图层边缘会采到图外（透明），四周多出一圈更亮的细线、图里的字也会发虚。
+    ///    只有图层被用户拖控制点改过大小（非 1:1）才退回平滑插值。
+    /// 2. **flipped 上下文里直接 `draw` 会上下颠倒** —— 先就地翻回来再画。
+    static func drawPastedImage(_ image: CGImage, in rect: CGRect, ctx: CGContext, flipped: Bool) {
+        let exact = abs(rect.width - CGFloat(image.width)) < 0.01
+            && abs(rect.height - CGFloat(image.height)) < 0.01
+        ctx.saveGState()
+        ctx.interpolationQuality = exact ? .none : .high
+        if flipped {
+            ctx.translateBy(x: rect.minX, y: rect.maxY)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
+        } else {
+            ctx.draw(image, in: rect)
+        }
+        ctx.restoreGState()
     }
 
     // MARK: - 文本框：排版 + 绘制

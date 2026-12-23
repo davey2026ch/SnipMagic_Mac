@@ -47,6 +47,10 @@ final class GifScreenRecorder: @unchecked Sendable {
     private var frames: [GifFrame] = []
 
     private var lastPixels: [UInt8]?
+    /// 上一帧的调色板上下文与索引（workQueue 独占）：画面变化不大时直接沿用，
+    /// 静止区域锁死索引，避免抖动图案在帧间乱跳。
+    private var paletteContext: GifCodec.PaletteContext?
+    private var lastIndices: [UInt8]?
     /// 最后一张**进画面**的帧的出现时间。与"下一件事"的差就是它的停留时长。
     private var lastKeptTime: CFTimeInterval = 0
     private var startedAt: CFTimeInterval = 0
@@ -239,6 +243,8 @@ final class GifScreenRecorder: @unchecked Sendable {
         isDraining = false
         frameLock.unlock()
         lastPixels = nil
+        paletteContext = nil
+        lastIndices = nil
         lastKeptTime = 0
     }
 
@@ -311,9 +317,21 @@ final class GifScreenRecorder: @unchecked Sendable {
     }
 
     private func append(_ pixels: [UInt8], delay: Int) {
-        let q = GifCodec.quantize(bgra: pixels, width: pixelWidth, height: pixelHeight)
-        guard !q.indices.isEmpty else { return }
-        let frame = GifFrame(indices: q.indices, palette: q.palette, minCodeSize: q.minCodeSize, delayMs: delay)
+        // 带上上一帧（原始像素 + 索引 + 调色板）：画面改动不大就沿用旧调色板，
+        // 且源像素没变的像素直接沿用上一帧索引 —— 静止区域不会因为重新抖动而闪。
+        let out = GifCodec.quantizeFrame(
+            bgra: pixels,
+            width: pixelWidth,
+            height: pixelHeight,
+            previous: paletteContext,
+            previousPixels: lastPixels,
+            previousIndices: lastIndices
+        )
+        guard !out.indices.isEmpty else { return }
+        paletteContext = out.context
+        lastIndices = out.indices
+        let frame = GifFrame(indices: out.indices, palette: out.context.palette,
+                             minCodeSize: out.context.minCodeSize, delayMs: delay)
         statsLock.lock()
         frames.append(frame)
         statsLock.unlock()

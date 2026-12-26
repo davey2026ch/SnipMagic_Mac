@@ -1,15 +1,12 @@
 import AppKit
+import ScreenCaptureKit
 
 protocol LongCaptureSessionDelegate: AnyObject {
     func longCaptureSession(_ session: LongCaptureSessionController, didFinish image: CGImage)
     func longCaptureSessionDidCancel(_ session: LongCaptureSessionController)
 }
 
-/// Drives an interactive long ("scrolling") screenshot:
-/// locks a screen region, polls ScreenCaptureKit while the user scrolls the
-/// target window, stitches frames via `LongScreenshotBuilder`, and shows a
-/// live control bar + preview. All of the app's own windows are excluded
-/// from every capture so the UI never leaks into the stitched pixels.
+/// Owns the main-thread UI and the lifetime of a single region stream.
 final class LongCaptureSessionController {
     private let screen: NSScreen
     private let region: CGRect          // global (bottom-left origin) coords
@@ -20,19 +17,16 @@ final class LongCaptureSessionController {
     private var previewPanel: NSPanel?
     private var previewImageView: NSImageView?
 
-    private var timer: Timer?
-    private var captureInFlight = false
     private var state: SessionState = .idle
-    private var consecutiveErrors = 0
-    private var lastPreviewAt: CFTimeInterval = 0
-
-    private let stitchQueue = DispatchQueue(label: "com.mimo.snipmagic.longcapture", qos: .userInitiated)
-    private var builder: LongScreenshotBuilder?
-    private var lastFrame: FrameData?
     private var activityToken: NSObjectProtocol?
-
-    private let pollInterval: TimeInterval = 0.25
-    private let firstDelay: TimeInterval = 0.35
+    private struct Capture {
+        let stream: SCStream
+        let output: LongCaptureOutput
+        let filter: SCContentFilter
+        let configuration: SCStreamConfiguration
+    }
+    private var capture: Capture?
+    private var streamInterrupted = false
 
     private enum SessionState {
         case idle, running, finishing, done
@@ -55,12 +49,12 @@ final class LongCaptureSessionController {
 
     // MARK: - Lifecycle
 
-    func start(delegate: LongCaptureSessionDelegate) {
+    func start(delegate: LongCaptureSessionDelegate, initial: CGImage) {
         self.delegate = delegate
         guard state == .idle else { return }
         state = .running
 
-        // Keep the timer honest while the user scrolls inside another app.
+        // Prevent App Nap while the user scrolls inside another app.
         activityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled],
             reason: "长截图拼接进行中"
@@ -70,21 +64,53 @@ final class LongCaptureSessionController {
         buildControlPanel()
         buildPreviewPanel()
 
-        let t = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
-            self?.tick()
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
-        // Give the just-closed overlay a moment so its dimming doesn't appear
-        // in the first (anchor) frame.
-        DispatchQueue.main.asyncAfter(deadline: .now() + firstDelay - pollInterval) { [weak self] in
-            self?.tick()
+        let output = LongCaptureOutput(initial: initial, wantsPreview: previewImageView != nil,
+                                       onProgress: { [weak self] in self?.apply($0) },
+                                       onStop: { [weak self] in self?.streamStopped() })
+        let config = SCStreamConfiguration()
+        config.sourceRect = CGRect(
+            x: region.minX - screen.frame.minX, y: screen.frame.maxY - region.maxY,
+            width: region.width, height: region.height
+        )
+        config.width = initial.width
+        config.height = initial.height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        config.queueDepth = 5
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.showsCursor = false
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.captureResolution = .best
+        let windows = ownWindowNumbers()
+        Task { @MainActor [self] in
+            do {
+                let filter = try await ScreenCaptureService.shared.contentFilter(
+                    screen: screen, excludingWindowNumbers: windows)
+                guard state != .done else { return }
+                let stream = SCStream(filter: filter, configuration: config, delegate: output)
+                try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
+                try await stream.startCapture()
+                guard state != .done else {
+                    try? await stream.stopCapture()
+                    return
+                }
+                capture = Capture(stream: stream, output: output, filter: filter, configuration: config)
+                // The user can press Done while ScreenCaptureKit is starting.
+                if state == .finishing { stopAndDrain() }
+            } catch {
+                guard state != .done else { return }
+                if state == .finishing {
+                    output.finish(finalSample: nil) { [weak self] in self?.complete($0) }
+                } else {
+                    cancel()
+                    let alert = NSAlert(error: error)
+                    alert.runModal()
+                }
+            }
         }
     }
 
     private func teardown() {
-        timer?.invalidate()
-        timer = nil
+        capture = nil
         borderWindow?.orderOut(nil)
         borderWindow = nil
         controlPanel?.orderOut(nil)
@@ -96,8 +122,12 @@ final class LongCaptureSessionController {
     }
 
     @objc func cancel() {
-        guard state == .running else { return }
+        guard state == .running || state == .finishing else { return }
+        let needsStop = state == .running
         state = .done
+        if needsStop, let capture {
+            Task { try? await capture.stream.stopCapture() }
+        }
         teardown()
         delegate?.longCaptureSessionDidCancel(self)
     }
@@ -105,66 +135,45 @@ final class LongCaptureSessionController {
     @objc func finish() {
         guard state == .running else { return }
         state = .finishing
-        timer?.invalidate()
-        timer = nil
         statusLabel?.stringValue = "正在生成长截图…"
+        stopAndDrain()
+    }
 
-        // One last capture so the very latest content (and footer) is included.
-        Task { @MainActor in
-            if let image = try? await Self.captureFrame(screen: self.screen, excluding: self.ownWindowNumbers()) {
-                self.enqueueFrame(image, thenFinish: true)
-            } else {
-                self.enqueueFinish()
+    // A system-initiated stop must not trigger another screen capture.
+    private func streamStopped() {
+        guard state == .running else { return }
+        streamInterrupted = true
+        finish()
+    }
+
+    private func stopAndDrain() {
+        guard let capture else { return }
+        if streamInterrupted {
+            capture.output.finish(finalSample: nil) { [weak self] in self?.complete($0) }
+            return
+        }
+        Task { @MainActor [self] in
+            try? await capture.stream.stopCapture()
+            guard state == .finishing else { return }
+            // One last region sample covers scrolling just before Done, even
+            // when the stream has not delivered its next frame yet.
+            let final = try? await SCScreenshotManager.captureSampleBuffer(
+                contentFilter: capture.filter, configuration: capture.configuration)
+            capture.output.finish(finalSample: final?.imageBuffer) { [weak self] in
+                self?.complete($0)
             }
         }
     }
 
-    // MARK: - Capture loop
-
-    @objc private func tick() {
-        guard state == .running, !captureInFlight else { return }
-        captureInFlight = true
-        let screen = self.screen
-        let excluded = ownWindowNumbers()
-        Task { @MainActor in
-            do {
-                let image = try await ScreenCaptureService.shared.capture(
-                    screen: screen,
-                    excludingWindowNumbers: excluded,
-                    showsCursor: false
-                )
-                self.enqueueFrame(image, thenFinish: false)
-            } catch {
-                self.captureInFlight = false
-                self.consecutiveErrors += 1
-                if self.consecutiveErrors >= 3 {
-                    self.cancel()
-                }
-            }
+    private func complete(_ image: CGImage?) {
+        guard state == .finishing else { return }
+        state = .done
+        teardown()
+        if let image {
+            delegate?.longCaptureSession(self, didFinish: image)
+        } else {
+            delegate?.longCaptureSessionDidCancel(self)
         }
-    }
-
-    private static func captureFrame(screen: NSScreen, excluding: [Int]) async throws -> CGImage {
-        try await ScreenCaptureService.shared.capture(
-            screen: screen,
-            excludingWindowNumbers: excluding,
-            showsCursor: false
-        )
-    }
-
-    private func pixelRect(for image: CGImage) -> CGRect? {
-        let f = screen.frame
-        guard f.width > 0, f.height > 0 else { return nil }
-        let sx = CGFloat(image.width) / f.width
-        let sy = CGFloat(image.height) / f.height
-        let px = (region.minX - f.minX) * sx
-        let pw = region.width * sx
-        let ph = region.height * sy
-        let py = CGFloat(image.height) - (region.maxY - f.minY) * sy
-        let rect = CGRect(x: px.rounded(), y: py.rounded(), width: pw.rounded(), height: ph.rounded())
-            .intersection(CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height)))
-        guard rect.width >= 8, rect.height >= 8 else { return nil }
-        return rect
     }
 
     private func ownWindowNumbers() -> [Int] {
@@ -175,94 +184,18 @@ final class LongCaptureSessionController {
         return numbers
     }
 
-    // MARK: - Stitching
-
-    private func enqueueFrame(_ fullImage: CGImage, thenFinish: Bool) {
-        guard let rect = pixelRect(for: fullImage), let crop = fullImage.cropping(to: rect),
-              let buffer = PixelBuffer(image: crop) else {
-            captureInFlight = false
-            if thenFinish { enqueueFinish() }
-            return
-        }
-        let time = CFAbsoluteTimeGetCurrent()
-        let finishAfter = thenFinish
-        stitchQueue.async { [weak self] in
-            guard let self else { return }
-            if self.builder == nil {
-                self.builder = LongScreenshotBuilder(width: buffer.width)
-            }
-            let frame = FrameData(buffer: buffer)
-            let event = self.builder?.process(frame: frame, at: time) ?? .skipped
-            self.lastFrame = frame
-            let rows = self.builder?.canvasRows ?? 0
-            let gaps = self.builder?.gapCount ?? 0
-            let capped = (self.builder?.capped ?? false)
-
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.captureInFlight = false
-                self.apply(event: event, rows: rows, gaps: gaps)
-                if capped, self.state == .running {
-                    self.finish()
-                } else if finishAfter, self.state == .finishing {
-                    self.enqueueFinish()
-                }
-            }
-        }
-    }
-
-    private func enqueueFinish() {
-        stitchQueue.async { [weak self] in
-            guard let self else { return }
-            let image = self.builder?.finish(with: self.lastFrame)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.state = .done
-                let hadContent = self.builder != nil
-                self.teardown()
-                if let image, hadContent {
-                    self.delegate?.longCaptureSession(self, didFinish: image)
-                } else {
-                    self.delegate?.longCaptureSessionDidCancel(self)
-                }
-            }
-        }
-    }
-
-    private func apply(event: LongScreenshotBuilder.Event, rows: Int, gaps: Int) {
-        guard state == .running || state == .finishing else { return }
-        switch event {
-        case .started:
-            statusLabel.stringValue = "已拼接 \(Self.fmt(rows)) px"
-        case .appended:
-            statusLabel.stringValue = "已拼接 \(Self.fmt(rows)) px"
-            refreshPreviewThrottled()
-        case .gap:
-            statusLabel.stringValue = "已拼接 \(Self.fmt(rows)) px · ⚠️ 滚动过快"
-            refreshPreviewThrottled()
-        default:
-            break
-        }
-        if gaps > 0 {
-            warningLabel.stringValue = "⚠️ \(gaps) 处可能缺失（滚动过快）"
+    private func apply(_ progress: LongCaptureOutput.Progress) {
+        guard state == .running else { return }
+        statusLabel.stringValue = "已拼接 \(Self.fmt(progress.rows)) px"
+        if progress.gaps > 0 {
+            warningLabel.stringValue = "⚠️ \(progress.gaps) 处可能缺失（滚动过快）"
             warningLabel.isHidden = false
         }
-    }
-
-    private func refreshPreviewThrottled() {
-        guard previewImageView != nil else { return }
-        let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastPreviewAt >= 1.0 else { return }
-        lastPreviewAt = now
-        stitchQueue.async { [weak self] in
-            guard let self, let preview = self.builder?.makePreviewImage(maxPixelWidth: 360) else { return }
-            DispatchQueue.main.async { [weak self] in
-                self?.previewImageView?.image = NSImage(cgImage: preview, size: NSSize(
-                    width: preview.width,
-                    height: preview.height
-                ))
-            }
+        if let preview = progress.preview {
+            previewImageView?.image = NSImage(cgImage: preview,
+                size: NSSize(width: preview.width, height: preview.height))
         }
+        if progress.capped { finish() }
     }
 
     private static func fmt(_ n: Int) -> String {

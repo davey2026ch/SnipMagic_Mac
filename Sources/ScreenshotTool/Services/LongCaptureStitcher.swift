@@ -1,14 +1,20 @@
 import Foundation
 import CoreGraphics
+import CoreVideo
 
 // MARK: - Pixel buffer
 
-/// RGBA8 (premultiplied) pixel buffer. Memory row 0 is the TOP row of the image,
+/// BGRA8 (premultiplied) pixel buffer. Memory row 0 is the TOP row of the image,
 /// which matches CGImage's provider layout, so buffers can be stitched vertically
 /// without any flipping.
 struct PixelBuffer {
+    static let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
     let width: Int
-    private(set) var bytes: [UInt8]
+    let bytes: [UInt8]
+
+    /// Ignore thin scroll indicators when aligning, while preserving every
+    /// original pixel in the result. Narrow regions need the full width.
+    var alignmentInset: Int { width >= 160 ? min(24, width / 40) : 0 }
 
     var height: Int { width > 0 ? bytes.count / (width * 4) : 0 }
     var rowBytes: Int { width * 4 }
@@ -19,86 +25,89 @@ struct PixelBuffer {
     }
 
     init?(image: CGImage) {
-        let w = image.width
-        let h = image.height
-        guard w > 0, h > 0 else { return nil }
-        guard let ctx = CGContext(
-            data: nil,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        guard let base = ctx.data else { return nil }
-        let ptr = base.assumingMemoryBound(to: UInt8.self)
-        self.bytes = [UInt8](UnsafeBufferPointer(start: ptr, count: w * h * 4))
-        self.width = w
+        let w = image.width, h = image.height
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        let drawn = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(data: raw.baseAddress, width: w, height: h,
+                                      bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: space, bitmapInfo: Self.bitmapInfo) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { return nil }
+        self.init(width: w, bytes: bytes)
+    }
+
+    /// Copy only the selected pixels. Never retain a surface from the stream pool.
+    init?(sample: CVPixelBuffer, width: Int, height: Int) {
+        guard CVPixelBufferGetPixelFormatType(sample) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetWidth(sample) >= width, CVPixelBufferGetHeight(sample) >= height,
+              CVPixelBufferLockBaseAddress(sample, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(sample, .readOnly) }
+        guard let source = CVPixelBufferGetBaseAddress(sample) else { return nil }
+        let stride = CVPixelBufferGetBytesPerRow(sample)
+        let length = width * 4
+        let pixels = [UInt8](unsafeUninitializedCapacity: length * height) { dst, count in
+            for row in 0..<height {
+                memcpy(dst.baseAddress! + row * length, source + row * stride, length)
+            }
+            count = length * height
+        }
+        self.init(width: width, bytes: pixels)
     }
 }
 
 // MARK: - Frame data
 
 /// A captured frame plus precomputed row signatures used for fast scroll detection.
-/// Each row is summarized into `segments` brightness sums; two rows "match" when all
-/// segment sums are within a tolerance — fuzzy enough to absorb anti-aliasing noise.
+/// Each row is summarized into `segments` mean brightness values; two rows "match" when all
+/// segment means are within a tolerance — fuzzy enough to absorb anti-aliasing noise.
 struct FrameData {
     static let segments = 16
 
     let buffer: PixelBuffer
-    /// segments × height brightness sums (Int32), row-major.
+    /// segments × height mean brightness values (Int32), row-major.
     let signatures: [Int32]
     /// A row is "distinctive" when its segments differ enough to be useful for
-    /// alignment (blank/gradient rows are excluded — they match every offset).
+    /// alignment (uniform backgrounds alone carry no displacement information).
     let distinctive: [Bool]
-    /// Pixels sampled per row for the signature (≤ 256).
-    let samplesPerRow: Int
-
     var height: Int { buffer.height }
     var width: Int { buffer.width }
 
-    /// Segment-match tolerance in sum space (≈ 14 luma per sampled pixel).
-    var segmentTolerance: Int32 {
-        Int32((samplesPerRow + FrameData.segments - 1) / FrameData.segments * 14)
-    }
-
     init(buffer: PixelBuffer) {
         self.buffer = buffer
-        let w = buffer.width
-        let h = buffer.height
-        let rowBytes = buffer.rowBytes
-        let bytes = buffer.bytes
+        let samplesPerSegment = min(16, max(1, buffer.width / Self.segments))
+        let samples = samplesPerSegment * Self.segments
+        let inset = buffer.alignmentInset
+        let span = buffer.width - 2 * inset
+        let columns = (0..<samples).map { (inset + $0 * span / samples) * 4 }
+        var sigs = [Int32](repeating: 0, count: buffer.height * Self.segments)
+        var dist = [Bool](repeating: false, count: buffer.height)
 
-        let samples = min(w, 256)
-        self.samplesPerRow = samples
-
-        var sigs = [Int32](repeating: 0, count: h * FrameData.segments)
-        var dist = [Bool](repeating: false, count: h)
-        let segSpan = (samples + FrameData.segments - 1) / FrameData.segments
-
-        for r in 0..<h {
-            let rowStart = r * rowBytes
-            var rowMin: Int32 = .max
-            var rowMax: Int32 = .min
-            for i in 0..<samples {
-                let x = (i * w) / max(samples, 1)
-                let idx = rowStart + x * 4
-                let luma = (Int32(bytes[idx]) * 3 + Int32(bytes[idx + 1]) * 6 + Int32(bytes[idx + 2])) / 10
-                let s = i * FrameData.segments / max(samples, 1)
-                sigs[r * FrameData.segments + s] += luma
+        for r in 0..<buffer.height {
+            let start = r * buffer.rowBytes
+            var low: Int32 = .max, high: Int32 = .min
+            for segment in 0..<Self.segments {
+                var sum: Int32 = 0
+                for i in 0..<samplesPerSegment {
+                    let idx = start + columns[segment * samplesPerSegment + i]
+                    let b = Int32(buffer.bytes[idx]), g = Int32(buffer.bytes[idx + 1])
+                    let red = Int32(buffer.bytes[idx + 2])
+                    sum += b + g * 6 + red * 3
+                }
+                let value = sum / Int32(10 * samplesPerSegment)
+                sigs[r * Self.segments + segment] = value
+                low = min(low, value)
+                high = max(high, value)
             }
-            for s in 0..<FrameData.segments {
-                let v = sigs[r * FrameData.segments + s]
-                rowMin = min(rowMin, v)
-                rowMax = max(rowMax, v)
-            }
-            // Spread large enough → row carries usable structure (text, edges…).
-            dist[r] = (rowMax - rowMin) >= Int32(max(segSpan * 18, 300))
+            // Horizontal dividers and full-width stripes can have no contrast
+            // within a row, yet still carry a strong vertical transition.
+            let index = r * Self.segments
+            dist[r] = high - low >= 12 || (r > 0 && abs(sigs[index] - sigs[index - Self.segments]) >= 4)
         }
-        self.signatures = sigs
-        self.distinctive = dist
+        signatures = sigs
+        distinctive = dist
     }
 }
 
@@ -115,93 +124,82 @@ enum ScrollDetectionResult {
 }
 
 enum ScrollDetector {
-    static let minStep = 4          // px; smaller shifts accumulate on the anchor
-    static let minOverlap = 40      // px of required overlap between frames
-    static let rowSampleCount = 48  // rows sampled per offset candidate
-    static let confidenceThreshold = 0.80
+    static let minOverlap = 40
+    static let rowSampleCount = 80
     static let pixelTolerance = 14
     static let verifyThreshold = 0.88
     static let maxVerifyCandidates = 24
 
     static func detect(anchor: FrameData, frame: FrameData) -> ScrollDetectionResult {
-        let H = min(anchor.height, frame.height)
-        guard H > minOverlap + 8 else { return .noChange }
-        let segs = FrameData.segments
+        let H = anchor.height
+        guard frame.height == H, frame.width == anchor.width else { return .unknown }
+        if anchor.buffer.bytes == frame.buffer.bytes { return .noChange }
 
-        // Fixed header/footer bands first — they sit at the same rows in both
-        // frames, so they can be excluded from the alignment window up front.
-        let topSticky = stickyBand(anchor: anchor, frame: frame, height: H, fromTop: true)
-        let bottomSticky = stickyBand(anchor: anchor, frame: frame, height: H, fromTop: false)
+        let top = stickyBand(anchor: anchor, frame: frame, height: H, fromTop: true)
+        let bottom = stickyBand(anchor: anchor, frame: frame, height: H, fromTop: false)
+        let contentHeight = H - top - bottom
+        let required = min(minOverlap, max(8, contentHeight / 3))
+        guard contentHeight >= required else { return .noChange }
 
-        // Compare only the middle rows so neither viewport edges nor the
-        // sticky bands bias the alignment toward dy = 0.
-        let windowLo = max(H / 10, topSticky)
-        let windowHi = min(H - H / 10, H - bottomSticky)
-
-        @inline(__always) func rowMatch(_ fa: Int, _ fb: Int) -> Bool {
-            let offA = fa * segs
-            let offB = fb * segs
-            let tol = anchor.segmentTolerance
-            for s in 0..<segs {
-                let diff = anchor.signatures[offA + s] - frame.signatures[offB + s]
-                if diff > tol || -diff > tol { return false }
-            }
-            return true
-        }
-
-        @inline(__always) func ratio(dy: Int) -> (ratio: Double, count: Int) {
-            // frame[r] corresponds to anchor[r + dy]. Both the frame row and
-            // the anchor row must lie inside the scrollable content region
-            // (between the sticky bands) — otherwise we'd compare against
-            // fixed header/footer pixels and score valid offsets as mismatches.
-            let contentHi = H - bottomSticky
-            let lo = max(windowLo, topSticky, -dy, topSticky - dy)
-            let hi = min(windowHi, contentHi, contentHi - dy)
-            guard hi > lo else { return (0, 0) }
-            let span = hi - lo
-            let step = max(1, span / rowSampleCount)
-            var matched = 0
-            var total = 0
-            var r = lo
-            while r < hi {
-                if frame.distinctive[r] && anchor.distinctive[r + dy] {
-                    total += 1
-                    if rowMatch(r + dy, r) { matched += 1 }
+        // Score the actual overlap. Trimming another 10% off the edges loses
+        // precisely the rows needed when the user scrolls almost a page.
+        func score(_ dy: Int, dense: Bool = false) -> Double? {
+            let lo = top + max(0, -dy)
+            let hi = H - bottom - max(0, dy)
+            let step = dense ? 1 : max(1, (hi - lo) / rowSampleCount)
+            var total = 0, matched = 0, error = 0
+            for r in stride(from: lo, to: hi, by: step) {
+                let old = r + dy
+                // Text against whitespace is evidence AGAINST this offset.
+                guard frame.distinctive[r] || anchor.distinctive[old] else { continue }
+                total += 1
+                var worst = 0
+                for s in 0..<FrameData.segments {
+                    let a = anchor.signatures[old * FrameData.segments + s]
+                    let b = frame.signatures[r * FrameData.segments + s]
+                    worst = max(worst, abs(Int(a - b)))
+                    if worst > pixelTolerance { break }
                 }
-                r += step
-            }
-            guard total >= 8 else { return (0, 0) }
-            return (Double(matched) / Double(total), total)
-        }
-
-        // Static / sub-pixel-jitter frame: dy = 0 already explains it.
-        if ratio(dy: 0).ratio >= confidenceThreshold {
-            return .noChange
-        }
-
-        // Ambiguous content (runs of identical rows) can make several offsets
-        // score perfectly. Collect all confident candidates, then verify them
-        // with strict pixel checks — in order: ratio desc, |dy| asc — and take
-        // the first that survives.
-        var candidates: [(dy: Int, ratio: Double)] = []
-        let maxDy = H - minOverlap
-        for d in 1...maxDy {
-            for dy in [d, -d] {
-                let res = ratio(dy: dy)
-                if res.ratio >= confidenceThreshold {
-                    candidates.append((dy, res.ratio))
+                if worst <= pixelTolerance {
+                    matched += 1
+                    error += worst
                 }
+            }
+            guard total >= 4, matched * 5 >= total * 4 else { return nil }
+            return (Double(matched) - Double(error) / 32) / Double(total)
+        }
+
+        func verified(_ dy: Int) -> Bool {
+            verifyPixels(anchor: anchor, frame: frame, dy: dy, height: H,
+                         topSticky: top, bottomSticky: bottom)
+        }
+
+        // Check short displacements first, including single-pixel scrolls.
+        // Only an exact signature match can short-circuit the full search.
+        var candidates: [(dy: Int, score: Double)] = []
+        for distance in 0...(contentHeight - required) {
+            for dy in [distance, -distance] {
+                if let sampled = score(dy) {
+                    // A repeated list can line up exactly at the sampling stride
+                    // while unique labels between the sampled rows have moved.
+                    let needsCheck = sampled == 1 && contentHeight - distance >= rowSampleCount * 2
+                    let confidence = needsCheck ? (score(dy, dense: true) ?? 0) : sampled
+                    if confidence == 1 {
+                        if verified(dy) {
+                            return dy == 0 ? .noChange : .scrolled(dy: dy, topSticky: top, bottomSticky: bottom)
+                        }
+                    } else if confidence > 0 {
+                        candidates.append((dy, confidence))
+                    }
+                }
+                if distance == 0 { break }
             }
         }
         candidates.sort {
-            $0.ratio != $1.ratio ? $0.ratio > $1.ratio : abs($0.dy) < abs($1.dy)
+            $0.score != $1.score ? $0.score > $1.score : abs($0.dy) < abs($1.dy)
         }
-
-        for cand in candidates.prefix(maxVerifyCandidates) {
-            if verifyPixels(anchor: anchor, frame: frame, dy: cand.dy, height: H,
-                            topSticky: topSticky, bottomSticky: bottomSticky) {
-                return .scrolled(dy: cand.dy, topSticky: topSticky, bottomSticky: bottomSticky)
-            }
+        for candidate in candidates.prefix(maxVerifyCandidates) where verified(candidate.dy) {
+            return candidate.dy == 0 ? .noChange : .scrolled(dy: candidate.dy, topSticky: top, bottomSticky: bottom)
         }
         return .unknown
     }
@@ -209,8 +207,9 @@ enum ScrollDetector {
     /// Are two frames essentially the same image (used to avoid fake "gaps"
     /// when the page is static or merely animating a tiny area)?
     static func framesSimilar(_ a: FrameData, _ b: FrameData) -> Bool {
-        let H = min(a.height, b.height)
-        let W = min(a.width, b.width)
+        guard a.width == b.width, a.height == b.height else { return false }
+        let H = a.height
+        let W = a.width
         guard H > 0, W > 0 else { return true }
         let rowStep = max(1, H / 24)
         let colStep = max(1, W / 24)
@@ -247,13 +246,14 @@ enum ScrollDetector {
         guard hi - lo >= 8 else { return false }
         let W = min(anchor.width, frame.width)
         let rowStep = max(1, (hi - lo) / 24)
-        let colStep = max(1, W / 16)
+        let inset = frame.buffer.alignmentInset
+        let colStep = max(1, (W - 2 * inset) / 32)
         var pass = 0
         var total = 0
         var r = lo
         while r < hi {
-            var c = 0
-            while c < W {
+            var c = inset
+            while c < W - inset {
                 let ia = ((r + dy) * W + c) * 4
                 let ib = (r * W + c) * 4
                 let dr = abs(Int(anchor.buffer.bytes[ia]) - Int(frame.buffer.bytes[ib]))
@@ -275,7 +275,8 @@ enum ScrollDetector {
     /// "sticky" between any two frames; a real fixed header/footer has structure.
     private static func stickyBand(anchor: FrameData, frame: FrameData, height H: Int, fromTop: Bool) -> Int {
         let W = min(anchor.width, frame.width)
-        let colStep = max(1, W / 64)
+        let inset = frame.buffer.alignmentInset
+        let colStep = max(1, (W - 2 * inset) / 64)
         let maxBand = H / 3
         var count = 0
         var distinctiveRows = 0
@@ -283,8 +284,8 @@ enum ScrollDetector {
             let r = fromTop ? i : H - 1 - i
             var equal = 0
             var total = 0
-            var c = 0
-            while c < W {
+            var c = inset
+            while c < W - inset {
                 let ia = (r * W + c) * 4
                 let ib = (r * W + c) * 4
                 let d = abs(Int(anchor.buffer.bytes[ia]) - Int(frame.buffer.bytes[ib]))
@@ -295,10 +296,18 @@ enum ScrollDetector {
                 c += colStep
             }
             guard total > 0, Double(equal) / Double(total) >= 0.95 else { break }
-            if frame.distinctive[r] { distinctiveRows += 1 }
+            if frame.distinctive[r] && anchor.distinctive[r] {
+                // A few partially sampled glyphs at a margin aren't a fixed bar.
+                let base = r * FrameData.segments
+                let matches = (base..<(base + FrameData.segments)).allSatisfy {
+                    abs(anchor.signatures[$0] - frame.signatures[$0]) <= 3
+                }
+                guard matches else { break }
+                distinctiveRows += 1
+            }
             count += 1
         }
-        guard count >= 8 else { return 0 }
+        guard count >= 8, distinctiveRows >= 3 else { return 0 }
         return count
     }
 }
@@ -317,8 +326,8 @@ final class LongScreenshotBuilder {
         case appended(Int)   // rows appended
         case noChange
         case scrolledUp
-        case gap(Int)        // discontinuity; rows appended after a separator
-        case skipped         // changed content during gap cooldown (animation…)
+        case gap             // discontinuity; rows appended after a separator
+        case skipped         // no reliable alignment yet
         case capped          // max height reached → caller should finish
     }
 
@@ -331,14 +340,13 @@ final class LongScreenshotBuilder {
     private(set) var accEnd = 0          // document coordinate of canvas bottom
     private(set) var docOffset = 0       // document coordinate of current frame row 0
     private var anchor: FrameData?
-    private var anchorTime: CFTimeInterval = 0
+    private var pendingGap: FrameData?
     private var lastGapTime: CFTimeInterval = -10
     private(set) var stickyTop = 0
     private(set) var stickyBottom = 0
     private(set) var gapCount = 0
     private(set) var capped = false
 
-    private static let anchorStaleness: CFTimeInterval = 1.5
     private static let gapCooldown: CFTimeInterval = 1.5
 
     /// Seam refinement: pixel-exact re-alignment of the append position against
@@ -348,7 +356,7 @@ final class LongScreenshotBuilder {
     private static let seamContextRows = 24
     private static let seamMaxAvgDiff = 48.0
 
-    private var endsWithSeparator = false
+    private var finished = false
 
     var canvasRows: Int {
         let rb = width * 4
@@ -365,147 +373,110 @@ final class LongScreenshotBuilder {
     // MARK: Processing
 
     func process(frame: FrameData, at time: CFTimeInterval) -> Event {
-        guard frame.width == width else { return .skipped }
-        let H = frame.height
-
-        guard let anchorFrame = anchor else {
-            canvas.setData(Data(frame.buffer.bytes))
-            accEnd = H
-            docOffset = 0
+        guard !finished, frame.width == width, frame.height > 0 else { return .skipped }
+        guard !capped else { return .capped }
+        guard let previous = anchor else {
+            appendRows(frame, from: 0, to: frame.height)
+            accEnd = canvasRows
             anchor = frame
-            anchorTime = time
-            return .started
+            return capped ? .capped : .started
         }
+        guard previous.height == frame.height else { return .skipped }
 
-        let result = ScrollDetector.detect(anchor: anchorFrame, frame: frame)
-
-        switch result {
-        case .noChange:
-            if time - anchorTime > LongScreenshotBuilder.anchorStaleness {
-                anchor = frame
-                anchorTime = time
-            }
-            return .noChange
-
-        case .scrolled(let dy, let topSticky, let bottomSticky):
-            if dy < 0 {
-                // Scrolled back up: nothing to append; doc bookkeeping keeps
-                // de-dup correct when the user scrolls down again.
-                docOffset += dy
-                anchor = frame
-                anchorTime = time
-                return .scrolledUp
-            }
-
-            docOffset += dy
-
-            if topSticky >= 8 {
-                stickyTop = max(stickyTop, min(topSticky, H / 3))
-            }
-            if bottomSticky >= 8 {
-                let newBottom = min(bottomSticky, H / 3)
-                if newBottom > stickyBottom {
-                    // The first frame included what turned out to be a fixed
-                    // footer; trim it off the canvas so it doesn't end up in
-                    // the middle of the stitched image.
-                    if canvasRows >= newBottom && footerMatches(frame, band: newBottom) {
-                        canvas.replaceBytes(in: NSRange(location: canvas.length - newBottom * width * 4, length: newBottom * width * 4), withBytes: nil, length: 0)
-                        accEnd -= newBottom
-                    }
-                    stickyBottom = newBottom
-                }
-            }
-
-            let e = H - stickyBottom
-            var s = max(stickyTop, accEnd - docOffset)
-
-            if docOffset + stickyTop > accEnd {
-                // Content jumped past everything we have (shouldn't normally
-                // happen when alignment succeeded) — stitch with a separator.
-                appendSeparator()
-                s = stickyTop
-                docOffset = accEnd - s
-                gapCount += 1
-                lastGapTime = time
-                appendRows(frame, from: s, to: e)
-                accEnd = docOffset + e
-                anchor = frame
-                anchorTime = time
-                return .gap(max(e - s, 0))
-            }
-
-            guard s < e else {
-                anchor = frame
-                anchorTime = time
+        var result = ScrollDetector.detect(anchor: previous, frame: frame)
+        let gapsBefore = gapCount
+        if case .unknown = result {
+            // A single animated, torn or partially loaded frame must not change
+            // the document coordinates. Try the trusted anchor again next time.
+            if ScrollDetector.framesSimilar(previous, frame) {
+                pendingGap = nil
                 return .noChange
             }
-
-            // Pixel-exact seam: find where the frame actually continues the
-            // canvas tail, then rebase docOffset so drift cannot accumulate.
-            if !endsWithSeparator {
-                let refined = refineSeam(frame, estimate: s, end: e)
-                s = refined
-                docOffset = accEnd - s
-            }
-
-            appendRows(frame, from: s, to: e)
-            accEnd = docOffset + e
-            anchor = frame
-            anchorTime = time
-            endsWithSeparator = false
-
-            if canvasRows >= maxRows {
-                capped = true
-                return .capped
-            }
-            return .appended(e - s)
-
-        case .unknown:
-            if ScrollDetector.framesSimilar(anchorFrame, frame) {
-                if time - anchorTime > LongScreenshotBuilder.anchorStaleness {
-                    anchor = frame
-                    anchorTime = time
-                }
-                return .noChange
-            }
-            if time - lastGapTime < LongScreenshotBuilder.gapCooldown {
-                // Likely animated content (video, lazy images). Re-anchor
-                // without inserting a separator.
-                anchor = frame
-                anchorTime = time
+            guard let pending = pendingGap else {
+                pendingGap = frame
                 return .skipped
             }
-            // Fast fling lost all overlap: append what we see behind a separator.
-            appendSeparator()
-            let s = stickyTop
-            let e = H - stickyBottom
-            if e > s {
-                appendRows(frame, from: s, to: e)
-                docOffset = accEnd - s
-                accEnd = docOffset + e
+            result = ScrollDetector.detect(anchor: pending, frame: frame)
+            if case .unknown = result {
+                pendingGap = frame
+                return .skipped
             }
-            gapCount += 1
-            lastGapTime = time
-            anchor = frame
-            anchorTime = time
-            return .gap(max(e - s, 0))
+            // A stable new scene or two mutually aligned frames confirm a jump.
+            // Retain the first frame after the gap, including its unique rows.
+            if case .noChange = result, time - lastGapTime < Self.gapCooldown {
+                pendingGap = frame
+                return .skipped
+            }
+            appendGap(pending, at: time)
+            if capped { return .capped }
         }
+        pendingGap = nil
+        let event: Event
+        switch result {
+        case .noChange:
+            event = .noChange
+        case .scrolled(let dy, let top, let bottom):
+            docOffset += dy
+            anchor = frame
+            if dy < 0 {
+                event = .scrolledUp
+            } else {
+                event = extendCanvas(frame, top: top, bottom: bottom, at: time)
+            }
+        case .unknown:
+            return .skipped
+        }
+        if capped { return .capped }
+        return gapCount > gapsBefore ? .gap : event
     }
 
-    /// Final image: canvas plus, if a fixed footer was detected, one clean copy
-    /// of it at the very bottom.
-    func finish(with lastFrame: FrameData?) -> CGImage? {
-        if let frame = lastFrame, stickyBottom > 0, frame.width == width {
-            let H = frame.height
-            let from = H - stickyBottom
-            if from >= 0 {
-                appendRows(frame, from: from, to: H)
-            }
+    private func appendGap(_ frame: FrameData, at time: CFTimeInterval) {
+        appendSeparator()
+        guard !capped else { return }
+        docOffset = accEnd - stickyTop
+        let end = frame.height - stickyBottom
+        appendRows(frame, from: stickyTop, to: end)
+        accEnd = docOffset + end
+        anchor = frame
+        gapCount += 1
+        lastGapTime = time
+    }
+
+    private func extendCanvas(_ frame: FrameData, top: Int, bottom: Int, at time: CFTimeInterval) -> Event {
+        stickyTop = max(stickyTop, top)
+        // Only the original viewport includes a footer. Never trim it twice
+        // when whitespace above the footer happens to match on a later frame.
+        if stickyBottom == 0, bottom > 0, footerMatches(frame, band: bottom) {
+            canvas.length -= bottom * width * 4
+            accEnd -= bottom
+            stickyBottom = bottom
         }
+
+        let end = frame.height - stickyBottom
+        let estimate = accEnd - docOffset
+        guard estimate >= stickyTop else {
+            appendGap(frame, at: time)
+            return .gap
+        }
+        guard estimate < end else { return .noChange }
+        let start = refineSeam(frame, estimate: estimate, end: end)
+        docOffset = accEnd - start
+        appendRows(frame, from: start, to: end)
+        accEnd = docOffset + end
+        return .appended(end - start)
+    }
+
+    /// Freeze the canvas before handing its data provider to the editor.
+    func finish() -> CGImage? {
+        if !finished, let frame = anchor, stickyBottom > 0 {
+            appendRows(frame, from: frame.height - stickyBottom, to: frame.height)
+        }
+        finished = true
+        pendingGap = nil
         return makeImage()
     }
 
-    func makeImage() -> CGImage? {
+    private func makeImage() -> CGImage? {
         let h = canvasRows
         guard h > 0 else { return nil }
         guard let provider = CGDataProvider(data: canvas as CFData) else { return nil }
@@ -516,7 +487,7 @@ final class LongScreenshotBuilder {
             bitsPerPixel: 32,
             bytesPerRow: width * 4,
             space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            bitmapInfo: CGBitmapInfo(rawValue: PixelBuffer.bitmapInfo),
             provider: provider,
             decode: nil,
             shouldInterpolate: false,
@@ -527,25 +498,27 @@ final class LongScreenshotBuilder {
     /// Small preview image. Rendered immediately (on the caller's queue) so the
     /// returned image owns its bytes and later canvas mutations are safe.
     func makePreviewImage(maxPixelWidth: Int) -> CGImage? {
-        guard let full = makeImage() else { return nil }
-        let w = full.width
-        let h = full.height
+        let w = width
+        let h = canvasRows
         guard w > 0, h > 0 else { return nil }
-        let targetW = min(maxPixelWidth, w)
-        let targetH = max(1, Int(Double(h) * Double(targetW) / Double(w)))
-        guard let ctx = CGContext(
-            data: nil,
-            width: targetW,
-            height: targetH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        ctx.interpolationQuality = .medium
-        // Image is huge compared to the preview — skip drawing if it would be
-        // excessively expensive more than ~every refresh interval.
-        ctx.draw(full, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        let scale = min(1, Double(maxPixelWidth) / Double(w), 1040 / Double(h))
+        let targetW = max(1, Int(Double(w) * scale))
+        let targetH = max(1, Int(Double(h) * scale))
+        // Sample into a small independent bitmap. Creating a CGImage backed
+        // by the growing NSMutableData for every preview can copy the full canvas.
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: targetW, height: targetH, bitsPerComponent: 8,
+                                  bytesPerRow: targetW * 4, space: space, bitmapInfo: PixelBuffer.bitmapInfo),
+              let dest = ctx.data else { return nil }
+        let columns = (0..<targetW).map { $0 * w / targetW }
+        for y in 0..<targetH {
+            let source = canvas.bytes.advanced(by: (y * h / targetH) * w * 4)
+            let row = dest.advanced(by: y * targetW * 4)
+            for x in 0..<targetW {
+                let pixel = source.load(fromByteOffset: columns[x] * 4, as: UInt32.self)
+                row.storeBytes(of: pixel, toByteOffset: x * 4, as: UInt32.self)
+            }
+        }
         return ctx.makeImage()
     }
 
@@ -555,13 +528,20 @@ final class LongScreenshotBuilder {
         guard from < to, from >= 0 else { return }
         let rowBytes = width * 4
         let start = from * rowBytes
-        let count = (to - from) * rowBytes
+        let rows = min(to - from, maxRows - canvasRows)
+        if rows + canvasRows >= maxRows { capped = true }
+        guard rows > 0 else { return }
+        let count = rows * rowBytes
         frame.buffer.bytes.withUnsafeBytes { raw in
             canvas.append(raw.baseAddress!.advanced(by: start), length: count)
         }
     }
 
     private func appendSeparator() {
+        guard canvasRows + Self.separatorRows < maxRows else {
+            capped = true
+            return
+        }
         let rowBytes = width * 4
         var row = [UInt8](repeating: 255, count: rowBytes)
         let half = LongScreenshotBuilder.separatorRows / 2
@@ -582,13 +562,14 @@ final class LongScreenshotBuilder {
     private func refineSeam(_ frame: FrameData, estimate s: Int, end e: Int) -> Int {
         let N = min(LongScreenshotBuilder.seamContextRows, canvasRows)
         guard N >= 12, frame.height > 0 else { return s }
-        let colStep = max(1, width / 64)
+        let inset = frame.buffer.alignmentInset
+        let colStep = max(1, (width - 2 * inset) / 64)
         let rows = canvasRows
         let canvasBytes = UnsafeRawPointer(canvas.bytes)
         let frameBytes = frame.buffer.bytes
         let frameH = frame.height
 
-        let lo = max(0, s - LongScreenshotBuilder.seamSearchRadius)
+        let lo = max(stickyTop + N, s - LongScreenshotBuilder.seamSearchRadius)
         let hi = min(e, s + LongScreenshotBuilder.seamSearchRadius)
         guard lo <= hi else { return s }
 
@@ -601,8 +582,8 @@ final class LongScreenshotBuilder {
             for i in 0..<N {
                 let cr = (rows - N + i) * width * 4
                 let fr = (cand - N + i) * width * 4
-                var c = 0
-                while c < width {
+                var c = inset
+                while c < width - inset {
                     let cc = cr + c * 4
                     let ff = fr + c * 4
                     score &+= Int64(abs(Int(canvasBytes.load(fromByteOffset: cc, as: UInt8.self)) - Int(frameBytes[ff])))
@@ -614,8 +595,10 @@ final class LongScreenshotBuilder {
             }
             guard count > 0 else { continue }
             let avg = Double(score) / Double(count)
-            // Strictly better keeps the smaller offset on ties (no duplicates).
-            if score < bestScore, avg < LongScreenshotBuilder.seamMaxAvgDiff {
+            // Blank or periodic tails may tie across the whole search range.
+            // Prefer the measured displacement, never the earliest matching row.
+            if avg < LongScreenshotBuilder.seamMaxAvgDiff,
+               score < bestScore || (score == bestScore && abs(cand - s) < abs(bestS - s)) {
                 bestScore = score
                 bestS = cand
             }

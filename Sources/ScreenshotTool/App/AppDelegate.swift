@@ -421,16 +421,17 @@ extension AppDelegate: CaptureOverlayDelegate {
         editorWindow.editorVC.addCapturedImage(image)
     }
 
-    func captureOverlay(_ overlay: CaptureOverlayController, didSelectRegion region: CGRect, on screen: NSScreen) {
+    func captureOverlay(_ overlay: CaptureOverlayController, didSelectRegion region: CGRect, initial: CGImage, on screen: NSScreen) {
         captureOverlay = nil
         let session = LongCaptureSessionController(screen: screen, region: region)
         longSession = session
-        session.start(delegate: self)
+        session.start(delegate: self, initial: initial)
     }
 }
 
 extension AppDelegate: LongCaptureSessionDelegate {
     func longCaptureSession(_ session: LongCaptureSessionController, didFinish image: CGImage) {
+        guard longSession === session else { return }
         longSession = nil
         editorWindow.showAndActivate()
         editorWindow.editorVC.addCapturedImage(image, title: "长截图")

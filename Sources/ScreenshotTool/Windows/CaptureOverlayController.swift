@@ -12,11 +12,11 @@ protocol CaptureOverlayDelegate: AnyObject {
     func captureOverlayDidCancel(_ overlay: CaptureOverlayController)
     func captureOverlay(_ overlay: CaptureOverlayController, didCapture image: CGImage, on screen: NSScreen)
     /// Called in `.longScreenshot` mode: region is in global screen coordinates.
-    func captureOverlay(_ overlay: CaptureOverlayController, didSelectRegion region: CGRect, on screen: NSScreen)
+    func captureOverlay(_ overlay: CaptureOverlayController, didSelectRegion region: CGRect, initial: CGImage, on screen: NSScreen)
 }
 
 extension CaptureOverlayDelegate {
-    func captureOverlay(_ overlay: CaptureOverlayController, didSelectRegion region: CGRect, on screen: NSScreen) {}
+    func captureOverlay(_ overlay: CaptureOverlayController, didSelectRegion region: CGRect, initial: CGImage, on screen: NSScreen) {}
 }
 
 final class CaptureOverlayController: NSWindowController {
@@ -159,12 +159,12 @@ final class CaptureOverlayController: NSWindowController {
         if mode == .longScreenshot {
             // Hand the locked region (global coords) to the long-capture session.
             let global = CGRect(
-                x: screen.frame.origin.x + viewRect.origin.x,
-                y: screen.frame.origin.y + viewRect.origin.y,
-                width: viewRect.width,
-                height: viewRect.height
+                x: screen.frame.minX + crop.minX / scale,
+                y: screen.frame.maxY - crop.maxY / scale,
+                width: crop.width / scale,
+                height: crop.height / scale
             )
-            overlayDelegate?.captureOverlay(self, didSelectRegion: global, on: screen)
+            overlayDelegate?.captureOverlay(self, didSelectRegion: global, initial: cropped, on: screen)
         } else {
             overlayDelegate?.captureOverlay(self, didCapture: cropped, on: screen)
         }

@@ -8,6 +8,7 @@ let package = Package(
         .executableTarget(
             name: "ScreenshotTool",
             path: "Sources/ScreenshotTool"
-        )
+        ),
+        .testTarget(name: "ScreenshotToolTests", dependencies: ["ScreenshotTool"])
     ]
 )

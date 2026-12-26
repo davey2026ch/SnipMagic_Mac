@@ -65,9 +65,9 @@ English | [简体中文](README.md)
 | Region capture | `⌘ ⇧ R` | Drag to select any area; our own windows are excluded. The pointer is **off by default** (Settings → "录制鼠标箭头 / 截图") |
 | Long capture | `⌘ ⇧ E` | Select an area, then scroll the page — frames are stitched into one tall image. The pointer is **never** included (stitching would repeat it) |
 
-**Stitching algorithm**: row signatures (16 segments) + full dy-offset search + candidate
-pixel verification + seam refinement (SAD correlation), with sticky top/bottom detection and
-document-coordinate de-duplication, so overlapping scroll regions join without ghosting.
+**Long capture** streams the selected region at up to 30 fps. Row signatures and pixel checks
+track movement and skip previously captured content when you scroll back. Keep some overlap
+between views. The stitcher waits for another frame to confirm a gap before inserting a separator.
 
 ## Editor
 
